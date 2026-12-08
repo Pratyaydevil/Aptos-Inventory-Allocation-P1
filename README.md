@@ -1,47 +1,109 @@
-# P1 — Omnichannel inventory reservation
+# P1 - Omnichannel inventory allocation
 
 ## Project overview
 
-P1 is an omnichannel inventory reservation service. It accepts cart
-reservations across multiple warehouse/store nodes, applies safety-stock
-limits, minimizes shipment count and travel distance, and protects durable
-stock counters across concurrent API replicas. Checkout is implemented as a
-recoverable saga: the reservation remains held while payment is pending or
-unknown, converts to sold stock when charged, or releases stock when declined.
-
-PostgreSQL is the shared source of truth for inventory, reservations, orders,
-payment-provider records, saga state, and idempotency responses. The two FastAPI
-replicas are stateless; either replica can process work and resume it after a
-process or API restart.
+P1 is an omnichannel inventory allocation and reservation service. It places
+cart lines across warehouse and store nodes while respecting safety stock,
+minimizing shipment count, and then minimizing distance. Checkout uses a
+recoverable saga: inventory stays reserved while payment is pending or unknown,
+becomes sold after a charge, and is released after a decline.
 
 ## Architecture
 
+<!-- mermaid-checked: no \n, no em-dash/en-dash, no {} in labels, subgraphs are id["label"], arrows are -->|"label"|, all subgraphs closed by end, ids unique -->
 ```mermaid
-flowchart LR
-    Client[Client / Postman] --> API1[API replica 1 :8001]
-    Client --> API2[API replica 2 :8002]
-    API1 --> PG[(PostgreSQL)]
-    API2 --> PG
-    API1 --> Worker[Background saga / expiry worker]
-    API2 --> Worker
-    Worker --> Payment[Mock payment provider]
-    Payment --> PG
-    Harness[Generate / benchmark / load / invariants] --> API1
-    Harness --> API2
+flowchart TD
+    subgraph Clients["Clients and test harness"]
+        User["API client"]
+        Harness["Python harness"]
+    end
+    subgraph Services["FastAPI replicas"]
+        ApiOne["Replica 1 with API and worker"]
+        ApiTwo["Replica 2 with API and worker"]
+    end
+    subgraph Logic["Application modules"]
+        Allocator["Allocation optimizer"]
+        Saga["Saga and expiry processing"]
+        Payment["Deterministic mock payment"]
+    end
+    subgraph Persistence["Shared durable data"]
+        Db[("PostgreSQL 17")]
+    end
+
+    User -->|"HTTP requests"| ApiOne
+    User -->|"HTTP requests"| ApiTwo
+    Harness -->|"load and checks"| ApiOne
+    Harness -->|"load and checks"| ApiTwo
+    ApiOne -->|"reservation placement"| Allocator
+    ApiTwo -->|"reservation placement"| Allocator
+    ApiOne -->|"API transactions"| Db
+    ApiTwo -->|"API transactions"| Db
+    ApiOne -->|"background tasks"| Saga
+    ApiTwo -->|"background tasks"| Saga
+    Saga -->|"charge or reconcile"| Payment
+    Saga -->|"save order and stock state"| Db
+    Payment -->|"persist payment result"| Db
 ```
 
-The background worker and API replicas share PostgreSQL rather than process-local
-locks. PostgreSQL row locks and transactions prevent overselling and make saga
-progress recoverable across replica restarts.
+Each replica runs the HTTP API and its own background saga and expiry worker.
+Both replicas use PostgreSQL as the shared source of truth; inventory
+consistency does not depend on process-local locks. The payment integration is
+a deterministic mock stored in the same database, not a separate payment
+service.
 
-## Tech stack
+### Component relationships
 
-- Python 3.12
-- FastAPI and Pydantic
-- PostgreSQL 17
-- Psycopg 3
-- Docker and Docker Compose
-- pytest and HTTPX
+<!-- mermaid-checked: no \n, no em-dash/en-dash, no {} in labels, subgraphs are id["label"], arrows are -->|"label"|, all subgraphs closed by end, ids unique -->
+```mermaid
+flowchart LR
+    subgraph ApiLayer["HTTP entry point"]
+        cMain["app.main FastAPI routes"]
+    end
+    subgraph BusinessLayer["Application logic"]
+        cAllocation["app.allocation optimizer"]
+        cWorker["app.worker saga and expiry"]
+        cPayment["app.payments mock adapter"]
+        cIdempotency["Idempotency handling"]
+    end
+    subgraph DataLayer["Data access"]
+        cDb["app.db Psycopg connection"]
+        cPostgres[("PostgreSQL schema")]
+    end
+
+    cMain -->|"requests placement"| cAllocation
+    cMain -->|"reads and writes state"| cDb
+    cMain -->|"stores replay result"| cIdempotency
+    cIdempotency -->|"uses transactions"| cDb
+    cWorker -->|"loads and updates orders"| cDb
+    cWorker -->|"charges or reconciles"| cPayment
+    cPayment -->|"stores provider state"| cDb
+    cDb -->|"SQL transactions"| cPostgres
+```
+
+### Technology stack summary
+
+| Layer | Technology | Version | Purpose |
+|---|---|---|---|
+| Runtime | Python | 3.12 | API, workers, and local harness |
+| HTTP API | FastAPI | 0.115.12 | REST endpoints and application lifecycle |
+| Request validation | Pydantic | 2.11.3 | Validate request models |
+| Database access | Psycopg | 3.2.6 | PostgreSQL connections and transactions |
+| Persistence | PostgreSQL | 17 | Shared durable inventory and saga state |
+| Containers | Docker Compose | v2 | Run the database and two API replicas |
+| Tests | pytest and HTTPX | 8.3.5 / 0.28.1 | Unit and API integration tests |
+
+### Data storage and architectural decisions
+
+PostgreSQL stores inventory counters, reservations and lines, orders,
+fulfilment, idempotency responses, and mock payment outcomes. There is no cache
+or message broker. Row-locked inventory transactions protect concurrent
+reservations; persisted order and payment state lets either replica continue
+recovery after a restart. The allocation optimizer uses bounded branch and
+bound (up to 100,000 search states) and reports when it cannot prove optimality.
+
+See [DESIGN.md](./DESIGN.md) for consistency and failure-mode details, and the
+[detailed architecture report](./.github/modernize/assessment/engines/facts/architecture-diagram.md)
+for the component inventory.
 
 ## Prerequisites
 
@@ -62,17 +124,24 @@ The Compose services use the following database configuration:
 
 Local Python commands use `localhost:5432`. Containers use `db:5432`.
 
-Two API replicas share PostgreSQL. Reservation writes lock only the requested SKU/node rows and maintain durable stock counters; checkout runs as a recoverable saga. See [DESIGN.md](./DESIGN.md) for consistency choices, failure handling, optimization limits, and deliberate omissions.
+Reservation writes lock only the requested SKU/node rows and maintain durable
+stock counters. Checkout runs as a recoverable saga. See [DESIGN.md](./DESIGN.md)
+for consistency choices, failure handling, optimization limits, and deliberate
+omissions.
 
 ## Run
 
-The commands below use Bash syntax (for example, Git Bash, WSL, or a Bash terminal in VS Code). Requires Docker Compose v2. Run them from the project directory:
+The commands below use Bash syntax (for example, Git Bash, WSL, or a Bash
+terminal in VS Code). Run them from the project directory. Start the services
+in one terminal:
 
 ```bash
 docker compose up --build
 ```
 
-The API is available at `http://localhost:8001` and `http://localhost:8002`. PostgreSQL starts empty. Seed sample inventory and check it:
+In a second terminal, install the Python packages, seed the sample inventory,
+and run the initial checks. The default dataset contains 1,200 units total
+across 50 SKUs and 15 nodes.
 
 ```bash
 python -m pip install -r requirements.txt
@@ -80,6 +149,104 @@ python harness/generate.py --url http://localhost:8001
 python -m harness.allocation_benchmark
 python harness/invariants.py --url http://localhost:8002
 ```
+
+## Bash command reference
+
+Run these commands from the repository root in Git Bash, WSL, or another
+Bash-compatible terminal. The test and harness commands assume the Docker
+services are running; API integration checks also need both replicas.
+
+### Start, stop, and inspect services
+
+| Command | Meaning |
+|---|---|
+| `docker compose up --build` | Build the API image if needed, then start PostgreSQL and both API replicas in the foreground. |
+| `docker compose up -d --build` | Build and start the same services in the background. |
+| `docker compose ps` | Show whether the database and API containers are running and healthy. |
+| `docker compose logs api1 api2 db` | Show service logs to investigate startup, database, or checkout problems. |
+| `docker compose down` | Stop and remove this project's containers and network; keep the database volume. |
+| `docker compose down -v` | Stop the services and delete this project's database volume so the database starts empty next time. This removes its stored data. |
+| `docker compose kill -s KILL api1` | Force-stop only `api1`; used to test recovery while `api2` remains available. |
+| `docker compose up -d api1` | Start/recreate `api1` in the background after the replica-recovery test. |
+
+### Install, seed, and inspect inventory
+
+| Command | Meaning |
+|---|---|
+| `python -m pip install -r requirements.txt` | Install the Python packages used by the API, harnesses, and tests. |
+| `python harness/generate.py --url http://localhost:8001` | Create the default sample dataset (50 SKUs, 15 nodes, 1,200 units total) through API replica 1. |
+| `python harness/generate.py --url http://localhost:8001 --skus 20 --nodes 5 --stock-units 500 --seed 73` | Generate a smaller/custom dataset; `--seed` makes generated data repeatable. |
+| `curl -fsS http://localhost:8001/health` | Check that replica 1 can reach PostgreSQL; `-f` treats HTTP errors as failures, `-sS` keeps output quiet except errors. |
+| `curl -fsS http://localhost:8002/health` | Perform the same health check against replica 2. |
+| `curl -fsS http://localhost:8001/inventory` | Print current inventory availability as JSON. |
+
+The generator accepts `--url`, `--skus`, `--nodes`, `--stock-units`, and
+`--seed`. Use `python harness/generate.py --help` to display those options.
+
+### Test, benchmark, and verify
+
+| Command | Meaning |
+|---|---|
+| `python -m pytest -q` | Run all tests; API integration tests are skipped when their required services are unavailable. |
+| `DATABASE_URL="postgresql://aptos:aptos@localhost:5432/inventory" python -m pytest -q -m "not slow"` | Run tests marked for the local PostgreSQL integration environment, excluding slow tests. The variable applies only to this command. |
+| `DATABASE_URL="postgresql://aptos:aptos@localhost:5432/inventory" python -m pytest -q tests/test_postgres_concurrency.py::test_last_unit_race_across_two_replicas` | Run the focused two-replica last-unit race test to check that concurrent reservations cannot oversell. |
+| `DATABASE_URL="postgresql://aptos:aptos@localhost:5432/inventory" python -m pytest -q tests/test_reservation_expiry_api.py` | Run the five-minute reservation expiry test; it takes at least five minutes. |
+| `python -m pytest -q tests/test_allocation.py` | Run allocation and shipment-optimization tests. |
+| `python -m harness.allocation_benchmark` | Compare the allocation optimizer with the nearest-node-per-line greedy approach. |
+| `python harness/invariants.py --url http://localhost:8002` | Check stock conservation and safety-stock invariants through replica 2. |
+| `python harness/load.py --url http://localhost:8001 --requests 5000 --workers 32` | Generate concurrent reservation/checkout traffic, using the default second replica and 50 SKUs, then wait for work to finish. |
+| `python harness/load.py --help` | Show load-test options, including the second API URL, request count, worker count, SKU count, and completion wait limit. |
+
+The load harness accepts `--url`, `--url2`, `--requests`, `--workers`,
+`--skus`, and `--wait-seconds`. The invariant checker accepts `--url`.
+
+### Try the reservation and checkout API
+
+These commands reserve one sample item, extract its reservation ID, then start
+checkout through the other replica. `curl -X POST` sends a POST request,
+`-H` sets a request header, and `-d` supplies the JSON body.
+
+```bash
+hold=$(curl -fsS -X POST http://localhost:8001/reservations \
+  -H "Idempotency-Key: cart-001" \
+  -H "Content-Type: application/json" \
+  -d '{"lines":[{"sku":"SKU-000","quantity":1}]}')
+printf '%s\n' "$hold"
+reservation_id=$(printf '%s' "$hold" | python -c 'import json,sys; print(json.load(sys.stdin)["reservation_id"])')
+curl -fsS -X POST http://localhost:8002/checkout \
+  -H "Idempotency-Key: checkout-001" \
+  -H "Content-Type: application/json" \
+  -d "{\"reservation_id\":\"$reservation_id\"}"
+```
+
+`hold=$(...)` saves the reservation response in a shell variable;
+`printf` displays it; the `python -c` command parses JSON and extracts the ID.
+The checkout request uses that ID. Poll its returned order ID with
+`curl -fsS http://localhost:8001/orders/<order-id>` to follow progress.
+
+### Check idempotent replay
+
+This sends the same reservation twice to different replicas with the same key.
+The final `test` command compares the response bodies and prints success only
+when both calls replay the same result.
+
+```bash
+body='{"lines":[{"sku":"SKU-000","quantity":1}]}'
+key="replay-demo-$$"
+first=$(curl -fsS -X POST http://localhost:8001/reservations \
+  -H "Idempotency-Key: $key" \
+  -H "Content-Type: application/json" \
+  -d "$body")
+second=$(curl -fsS -X POST http://localhost:8002/reservations \
+  -H "Idempotency-Key: $key" \
+  -H "Content-Type: application/json" \
+  -d "$body")
+test "$first" = "$second" && echo "PASS: replay returned the original response"
+```
+
+`$$` expands to the current shell process ID, giving this example a mostly
+unique key. Use a fresh key for a new request; idempotency records persist in
+the database.
 
 ## API walk-through
 
@@ -107,6 +274,57 @@ for another operation returns `409 IDEMPOTENCY_KEY_REUSED`.
 
 All write endpoints also return `422` for missing/invalid headers or request
 fields. Database failures return `500 DATABASE_ERROR`.
+
+### Bash commands for every API method
+
+Run this example from Git Bash, WSL, or another Bash-compatible terminal while
+Docker Compose is running. It creates a unique SKU and node, then carries the
+reservation ID and order ID through checkout. The `Idempotency-Key` values are
+unique to this run; keep the commands in the same terminal session.
+
+```bash
+# GET /health: verify this API replica can reach PostgreSQL.
+curl -fsS http://localhost:8001/health
+
+# POST /inventory: seed one node and ten units, with two units as safety stock.
+RUN_ID="$(date +%s)-$$"
+API_URL="http://localhost:8001"
+NODE_ID="demo-node-$RUN_ID"
+SKU="demo-sku-$RUN_ID"
+curl -fsS -X POST "$API_URL/inventory" \
+  -H "Idempotency-Key: inventory-$RUN_ID" \
+  -H "Content-Type: application/json" \
+  -d "{\"nodes\":[{\"node_id\":\"$NODE_ID\",\"distance_km\":3.5}],\"stock\":[{\"sku\":\"$SKU\",\"node_id\":\"$NODE_ID\",\"quantity\":10,\"safety_stock\":2}]}"
+
+# GET /inventory: inspect physical, reserved, sold, and online quantities.
+curl -fsS "$API_URL/inventory"
+
+# POST /reservations: hold two units of the SKU and save the returned reservation ID.
+HOLD="$(curl -fsS -X POST "$API_URL/reservations" \
+  -H "Idempotency-Key: reservation-$RUN_ID" \
+  -H "Content-Type: application/json" \
+  -d "{\"lines\":[{\"sku\":\"$SKU\",\"quantity\":2}] }")"
+printf '%s\n' "$HOLD"
+RESERVATION_ID="$(printf '%s' "$HOLD" | python -c 'import json,sys; print(json.load(sys.stdin)["reservation_id"])')"
+
+# POST /checkout: start checkout for that active reservation and save the order ID.
+ORDER="$(curl -fsS -X POST "$API_URL/checkout" \
+  -H "Idempotency-Key: checkout-$RUN_ID" \
+  -H "Content-Type: application/json" \
+  -d "{\"reservation_id\":\"$RESERVATION_ID\"}")"
+printf '%s\n' "$ORDER"
+ORDER_ID="$(printf '%s' "$ORDER" | python -c 'import json,sys; print(json.load(sys.stdin)["order_id"])')"
+
+# GET /orders/{order_id}: check the order's current status and fulfilment.
+curl -fsS "$API_URL/orders/$ORDER_ID"
+```
+
+The checkout response is asynchronous: the final command may initially show
+`CHECKOUT_PENDING` or `PAYMENT_UNKNOWN`. Repeat the `GET /orders/$ORDER_ID`
+command to observe `CONFIRMED` or `PAYMENT_DECLINED`. The reservation endpoint
+returns `409 OUT_OF_STOCK` if online stock is insufficient. Run the inventory
+seed with a fresh `RUN_ID` each time so it does not overwrite inventory that is
+already reserved or sold.
 
 ### Reservation lifecycle
 
@@ -245,7 +463,7 @@ at `compose.yaml`, and design rationale at `DESIGN.md`.
 | Scenario | How to test | Expected result |
 |---|---|---|
 | Hold and expiry | Reserve 3 units from a dedicated 10-unit SKU. Check `GET /inventory` immediately and again after 5 minutes. | Online availability drops by 3 while held; the worker expires the hold without an API call and availability returns to 10. |
-| Last-unit race | Run `test_last_unit_race_across_two_replicas` above; it seeds one unit and sends simultaneous requests to ports 8001 and 8002 with different keys. | Exactly one request returns `201`; the other returns `409 OUT_OF_STOCK`. Inventory shows one reserved unit, zero sold, and zero available. |
+| Last-unit race | Run `test_last_unit_race_across_two_replicas` above; it seeds one unit and sends simultaneous reservation requests to ports 8001 and 8002 with different keys. | Exactly one reservation returns `201`; the other returns `409 OUT_OF_STOCK`. Inventory shows one reserved unit, zero sold, and zero available. |
 | Payment declined | Submit checkout for a held reservation and poll `GET /orders/{order_id}`. | The order reaches `PAYMENT_DECLINED`; its reservation is `RELEASED`, no fulfilment is recorded, and stock is available again. |
 | Payment unknown | Poll the order frequently after checkout; the mock provider exposes an unknown result temporarily before reconciliation. | While status is `PAYMENT_UNKNOWN`, stock remains reserved and the order is not confirmed. Reconciliation eventually confirms a charge or releases a decline. |
 | Fewest shipments | Run `python -m pytest -q tests/test_allocation.py` and `python -m harness.allocation_benchmark`. | The A/B/C fixture chooses W2 for all lines (one shipment), rather than the two nearer nodes selected by greedy. |
@@ -253,34 +471,8 @@ at `compose.yaml`, and design rationale at `DESIGN.md`.
 | Idempotent replay | Repeat a write with the exact same `Idempotency-Key` and request body, including checkout. | The replay returns the original status/body and does not create another reservation or order. Reusing the key for another operation returns `409`. |
 | Crash during checkout | Start the load test, kill `api1` during processing, then restart it. After the load run completes, run the invariant checker. | The surviving worker or restarted replica resumes persisted work; eventually there are no leaked reservations and stock invariants hold. |
 
-Manual reservation replay against the seeded sample:
-
-```bash
-body='{"lines":[{"sku":"SKU-000","quantity":1}]}'
-key="replay-demo-$$"
-first=$(curl -fsS -X POST http://localhost:8001/reservations \
-  -H "Idempotency-Key: $key" \
-  -H "Content-Type: application/json" \
-  -d "$body")
-second=$(curl -fsS -X POST http://localhost:8002/reservations \
-  -H "Idempotency-Key: $key" \
-  -H "Content-Type: application/json" \
-  -d "$body")
-test "$first" = "$second" && echo "PASS: replay returned the original response"
-```
-
-Payment outcomes are selected deterministically from the generated order ID, not through a test-only API switch. A single checkout may not produce a decline or timeout; submit multiple checkouts and poll each order to observe both paths. The unknown state is temporary because the mock provider resolves it after its status becomes visible.
-
-To exercise replica recovery, run the load test in one terminal and, while it is active, run this in another:
-
-```bash
-docker compose kill -s KILL api1
-docker compose up -d api1
-```
-
-After the load test completes, run `python harness/invariants.py --url http://localhost:8002`. The load harness waits up to 6 minutes for reservations to finish processing. `docker compose down -v` removes the named database volume so the sample 1,200-unit dataset can be reseeded. The harness scripts are separate from application code: `invariants.py` checks stock conservation and safety floors; `load.py` creates concurrent holds and checkouts across both replicas.
-
-There is no customer-initiated reservation-cancellation endpoint in the current API. Reservations are released automatically after expiry or a confirmed payment decline; the expiry test covers the former and the checkout test covers the latter when that simulated outcome occurs.
+Manual scenario scripts and Definition-of-done checks have moved to
+[the manual testing guide](./docs%28for%20testing%20worked%20example%29/manual-testing.md).
 
 ## Known limits / next week
 

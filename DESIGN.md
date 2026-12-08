@@ -1,43 +1,207 @@
-# P1 design: reservation and fulfilment
+# P1 design: inventory, allocation, and checkout
 
-## Hard core and component flow
+P1 is a Python 3.12 and FastAPI service that reserves inventory across store
+and warehouse nodes. Two API replicas share PostgreSQL, which is the durable
+source of truth for stock, reservations, orders, idempotency, and payment
+simulation state.
 
-The hard core is **cross-replica stock conservation while a payment has an ambiguous outcome**. PostgreSQL is the authority for inventory, holds, idempotency, orders, and saga state. Both stateless FastAPI replicas use that same database. A hold transaction locks only the inventory rows for the requested SKUs, in stable `(sku, node_id)` order; it computes a capacity-safe hold placement from each row's online capacity and increments the exact reserved counters before commit. The resulting order fulfilment rows are written only after payment succeeds. No process-local lock participates in correctness.
+## Runtime architecture
 
-```text
-Client ── POST /reservations, /checkout ──> API replica 1 or 2
-                                                │
-                                                ├── row-locked inventory + reservations
-                                                ├── durable idempotency responses
-                                                └── orders / reservation lines
-                                                      │
-                    worker on either replica ────────┤
-                                                      ├── mock payment provider record
-                                                      └── resume/reconcile saga
-                         all durable state ─────────> PostgreSQL
+Both Compose API containers run the same application. Each starts its own
+background worker for checkout processing and reservation expiry. Allocation
+and payment handling are Python modules inside the API application, not
+separately deployed services. The payment integration is deterministic mock
+logic backed by PostgreSQL; there is no external payment gateway, cache, or
+message broker.
+
+<!-- mermaid-checked: no \n, no em-dash/en-dash, no {} in labels, subgraphs are id["label"], arrows are -->|"label"|, all subgraphs closed by end, ids unique -->
+```mermaid
+flowchart TD
+    subgraph ClientLayer["Clients and test harness"]
+        Client["API client"]
+        Harness["Python harness"]
+    end
+    subgraph ReplicaLayer["FastAPI replicas"]
+        ApiOne["api1 API and worker"]
+        ApiTwo["api2 API and worker"]
+    end
+    subgraph LogicLayer["Application modules"]
+        Allocator["Bounded allocation optimizer"]
+        SagaWorker["Checkout and expiry worker"]
+        MockPayment["Deterministic mock payment"]
+    end
+    subgraph DataLayer["Shared durable data"]
+        Pg[("PostgreSQL 17")]
+    end
+
+    Client -->|"HTTP requests"| ApiOne
+    Client -->|"HTTP requests"| ApiTwo
+    Harness -->|"seed load and check"| ApiOne
+    Harness -->|"seed load and check"| ApiTwo
+    ApiOne -->|"reservation placement"| Allocator
+    ApiTwo -->|"reservation placement"| Allocator
+    ApiOne -->|"API transactions"| Pg
+    ApiTwo -->|"API transactions"| Pg
+    ApiOne -->|"runs background worker"| SagaWorker
+    ApiTwo -->|"runs background worker"| SagaWorker
+    SagaWorker -->|"charge or reconcile"| MockPayment
+    SagaWorker -->|"persist order and stock state"| Pg
+    MockPayment -->|"persist payment result"| Pg
 ```
 
-The mock payment's provider record is committed independently and keyed by order ID. A retry of a charge therefore cannot charge twice. A simulated timeout returns `PAYMENT_UNKNOWN`, keeps the hold, and exposes the provider outcome after a short reconciliation delay. A decline releases held quantities; a charge atomically converts reserved quantities to sold quantities and confirms the order. The worker performs payment/provider I/O outside the order-row lock, then locks the order only while applying a terminal or reconciliation transition. This avoids a foreign-key insert waiting on a worker-held order lock. A process killed after provider success leaves the durable order pending, and another worker repeats the idempotent provider query and completes the stock transition.
+The diagram shows shared application modules for readability. At runtime, each
+replica has its own worker process task, while PostgreSQL is shared.
 
-## Data and invariants
+## Reservation and allocation transaction
 
-`inventory(sku,node)` stores initial, reserved, sold, and safety counts. Physical availability is `initial - reserved - sold`; online capacity additionally subtracts safety stock. The database check prevents `reserved + sold + safety > initial`. For every position, `sold + reserved + physical_available = initial`, and physical availability never falls below safety stock.
+`POST /reservations` claims or replays an idempotency key, locks the inventory
+positions for the requested SKUs, computes online capacity after safety stock,
+and asks the bounded optimizer for a placement. A successful placement,
+reservation lines, reserved counters, and response are committed together.
+An infeasible request records and returns `409 OUT_OF_STOCK`.
 
-`reservations` owns expiry and lifecycle state; `reservation_lines` records the exact node/SKU quantities held and to release or consume. `order_fulfilment` records the final node allocation only after payment succeeds. `orders` and `mock_payments` persist saga and provider state. `idempotency_keys` binds a key to operation, status code, and response. A concurrent duplicate blocks on the unique key and then reads the committed response; reusing a key for another operation is rejected.
+<!-- mermaid-checked: no \n, no em-dash/en-dash, no {} in labels, subgraphs are id["label"], arrows are -->|"label"|, all subgraphs closed by end, ids unique -->
+```mermaid
+flowchart LR
+    rRequest["POST reservations"]
+    rIdempotency["Claim or inspect idempotency key"]
+    rReplay["Return original status and body"]
+    rLock["Lock requested SKU and node rows"]
+    rCapacity["Compute online capacity after safety stock"]
+    rOptimizer["Choose feasible nodes by shipment count then distance"]
+    rPersist["Write reservation, lines, counters, and response"]
+    rCreated["Commit and return 201"]
+    rRejected["Persist 409 OUT_OF_STOCK response"]
 
-## Allocation and consistency
+    rRequest -->|"begin request"| rIdempotency
+    rIdempotency -->|"key already completed"| rReplay
+    rIdempotency -->|"new key"| rLock
+    rLock -->|"read locked counters"| rCapacity
+    rCapacity -->|"capacity per SKU and node"| rOptimizer
+    rOptimizer -->|"placement found"| rPersist
+    rOptimizer -->|"no feasible placement"| rRejected
+    rPersist -->|"transaction commit"| rCreated
+```
 
-For each cart, a bounded branch-and-bound search selects a feasible subset of nodes. The objective is lexicographic: minimum active nodes (shipments), then minimum sum of selected-node distances. A greedy feasible set seeds the upper bound; capacity suffixes and a per-SKU lower bound prune the search. The default budget is 100,000 search states. If exhausted, the best feasible set is returned with `optimizer.optimal=false`; infeasible demand returns `409 OUT_OF_STOCK`. The remaining risk is that a bounded result can be feasible but not globally optimal on an adversarial large node set.
+The online capacity of an inventory position is
+`initial_qty - sold_qty - reserved_qty - safety_stock`. The allocation
+objective is lexicographic: minimize the number of used nodes, then the sum of
+their distances. The default search budget is 100,000 states. If the bound is
+reached after finding a feasible placement, the API returns that placement with
+`optimizer.optimal=false`; otherwise a proven placement has `optimal=true`.
 
-Isolation is based on PostgreSQL row locks and atomic transactions, not a global inventory lock. Concurrent requests for disjoint SKU/node rows can proceed independently. Requests touching shared rows serialize only on those rows. The consistent SKU/node lock ordering avoids deadlocks among hold transactions.
+## Checkout saga and recovery
 
-## Failure modes and deliberate scope
+`POST /checkout` changes an active reservation to `CHECKOUT_PENDING`, inserts
+an order, and returns `202`. A worker on either replica processes orders in
+`CHECKOUT_PENDING` or `PAYMENT_UNKNOWN`. The mock payment result is stored once
+per order ID. A timeout that makes the provider result temporarily unavailable
+sets the order to `PAYMENT_UNKNOWN` but keeps the reservation held. A later
+worker pass reads the same persisted result and completes the saga.
 
-* **API dies before hold commit:** transaction rolls back; replay may safely create the hold.
-* **API dies after checkout commit:** the order is durable and a replica worker resumes it.
-* **Payment timeout:** retain stock and reconcile; never infer decline from transport failure.
-* **Decline:** release each persisted reservation line exactly once in the same transaction that marks the reservation released.
-* **Abandoned cart:** both replicas run an expiry worker; row locking prevents double release.
-* **Database unavailable:** writes fail explicitly; no in-memory fallback or success response.
+<!-- mermaid-checked: no \n, no em-dash/en-dash, no {} in labels, subgraphs are id["label"], arrows are -->|"label"|, all subgraphs closed by end, ids unique -->
+```mermaid
+flowchart TD
+    sCheckout["POST checkout"]
+    sPending["Persist CHECKOUT_PENDING order and reservation"]
+    sWorker["Replica worker reads pending or unknown orders"]
+    sPayment["Read or persist mock payment by order ID"]
+    sUnknown["PAYMENT_UNKNOWN keeps stock reserved"]
+    sRetry["Later worker pass reconciles payment"]
+    sConfirmed["CONFIRMED writes fulfilment and moves reserved to sold"]
+    sDeclined["PAYMENT_DECLINED releases reserved quantities"]
+    sDb[("PostgreSQL")]
 
-Deliberately left out: real payment integration, cancellation/refunds after confirmed orders, stock replenishment, customer-specific distances, warehouse cut-off rules, and a sophisticated solver for very large node sets. The mock provider shares PostgreSQL for deterministic local recovery testing, rather than pretending to model an independent payment network.
+    sCheckout -->|"active reservation"| sPending
+    sPending -->|"commit durable saga state"| sDb
+    sDb -->|"resume after restart"| sWorker
+    sWorker -->|"charge or reconcile"| sPayment
+    sPayment -->|"timed out and result not visible"| sUnknown
+    sUnknown -->|"keep reservation held"| sDb
+    sUnknown -->|"next worker pass"| sRetry
+    sRetry -->|"query persisted result"| sPayment
+    sPayment -->|"charged"| sConfirmed
+    sPayment -->|"declined"| sDeclined
+    sRetry -->|"later charge"| sConfirmed
+    sRetry -->|"later decline"| sDeclined
+    sConfirmed -->|"commit fulfilment and stock transition"| sDb
+    sDeclined -->|"commit release and order state"| sDb
+```
+
+The worker calls the mock payment handler before locking the order for its
+status transition. It then locks and rechecks the order before changing stock,
+so concurrent workers cannot apply a terminal transition twice. If a process
+stops after the payment result is persisted but before the order transition
+commits, a worker after restart reuses the order-keyed payment result and
+continues from the durable order and reservation lines.
+
+## Data model and invariants
+
+| Table or view | Responsibility |
+|---|---|
+| `nodes` | Node identifiers and distance values |
+| `inventory` | Initial, reserved, sold, and safety-stock counters |
+| `inventory_positions` | Physical and online availability view |
+| `reservations` | Hold status and five-minute expiry |
+| `reservation_lines` | SKU, node, and quantity held by a reservation |
+| `orders` | Checkout saga status and reservation relationship |
+| `order_fulfilment` | Final SKU/node allocations for confirmed orders |
+| `mock_payments` | Idempotent mock outcome and reconciliation visibility time |
+| `idempotency_keys` | Operation, original HTTP status, and response body |
+
+For each inventory position:
+
+```text
+physical_available = initial_qty - reserved_qty - sold_qty
+online_available = physical_available - safety_stock
+sold_qty + reserved_qty + physical_available = initial_qty
+```
+
+The database check constraint enforces
+`reserved_qty + sold_qty + safety_stock <= initial_qty`. This keeps physical
+availability at or above safety stock and online availability nonnegative.
+Reservation and checkout writes use transactions so the counters, lifecycle
+status, and persisted response move together.
+
+## Concurrency and failure handling
+
+- **Reservation race:** matching inventory rows are selected `FOR UPDATE`,
+  ordered by SKU and node. Requests with overlapping locked row sets serialize;
+  requests with disjoint locked row sets can proceed independently.
+- **Idempotent replay:** a primary key on the idempotency key prevents duplicate
+  writes. Replays of the same operation return the stored status and body;
+  using the key for a different operation is rejected.
+- **Two workers select one order:** payment simulation is idempotent by order
+  ID. Each worker locks and rechecks the order before applying a terminal
+  update, so only one transaction consumes or releases its reservation.
+- **Hold expiry:** workers lock expired `HELD` reservations with
+  `SKIP LOCKED`; releasing counters and changing the reservation status happen
+  in the same transaction.
+- **Payment timeout:** keep stock reserved and reconcile. A transport timeout
+  is not treated as a decline.
+- **Process restart:** pending orders, reservation lines, and payment outcomes
+  are durable in PostgreSQL, so either replica can resume the saga.
+- **Database unavailable:** writes fail explicitly; there is no in-memory
+  fallback or success-shaped response.
+
+## Allocation strategy and limits
+
+The bounded branch-and-bound optimizer searches node subsets. A greedy
+feasible set seeds its upper bound; capacity suffixes and per-SKU lower bounds
+prune the search. It returns the best feasible result found and reports
+`optimal=false` if the state budget was exhausted. A feasible but bounded
+result may not be globally optimal for an unusually large or adversarial node
+set.
+
+The load harness uses one-SKU baskets by default. Its invariant checker
+validates stock conservation and safety-stock floors; allocation benchmarks
+compare the optimizer with nearest-node-per-line greedy allocation.
+
+## Deliberate scope
+
+The local payment adapter shares PostgreSQL and does not model network
+partitions to an independently operated payment service. The project also
+does not implement post-confirmation cancellation or refunds, replenishment,
+customer-specific distance matrices, or warehouse cut-off rules. A real
+payment integration would need its own provider adapter and reconciliation
+policy while preserving the persisted order and inventory invariants.
