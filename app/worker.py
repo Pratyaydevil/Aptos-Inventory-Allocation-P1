@@ -13,14 +13,20 @@ logger = logging.getLogger(__name__)
 def _release_reservation(conn, reservation_id: uuid.UUID, status: str) -> None:
     conn.execute(
         """
-        UPDATE inventory AS i
-        SET reserved_qty = i.reserved_qty - lines.quantity
+        UPDATE inventory_shards AS s
+        SET reserved_qty = s.reserved_qty - lines.quantity
         FROM (
-            SELECT sku, node_id, quantity
-            FROM reservation_lines WHERE reservation_id = %s
+            SELECT sku, node_id, shard_id, quantity
+            FROM reservation_shards WHERE reservation_id = %s
         ) AS lines
-        WHERE i.sku = lines.sku AND i.node_id = lines.node_id
+        WHERE s.sku = lines.sku
+          AND s.node_id = lines.node_id
+          AND s.shard_id = lines.shard_id
         """,
+        (reservation_id,),
+    )
+    conn.execute(
+        "DELETE FROM reservation_shards WHERE reservation_id = %s",
         (reservation_id,),
     )
     conn.execute(
@@ -111,15 +117,21 @@ def _process_one_order() -> bool:
                 )
                 conn.execute(
                     """
-                    UPDATE inventory AS i
-                    SET reserved_qty = i.reserved_qty - lines.quantity,
-                        sold_qty = i.sold_qty + lines.quantity
+                    UPDATE inventory_shards AS s
+                    SET reserved_qty = s.reserved_qty - lines.quantity,
+                        sold_qty = s.sold_qty + lines.quantity
                     FROM (
-                        SELECT sku, node_id, quantity
-                        FROM reservation_lines WHERE reservation_id = %s
+                        SELECT sku, node_id, shard_id, quantity
+                        FROM reservation_shards WHERE reservation_id = %s
                     ) AS lines
-                    WHERE i.sku = lines.sku AND i.node_id = lines.node_id
+                    WHERE s.sku = lines.sku
+                      AND s.node_id = lines.node_id
+                      AND s.shard_id = lines.shard_id
                     """,
+                    (current["reservation_id"],),
+                )
+                conn.execute(
+                    "DELETE FROM reservation_shards WHERE reservation_id = %s",
                     (current["reservation_id"],),
                 )
                 conn.execute(

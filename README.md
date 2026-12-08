@@ -23,6 +23,8 @@ flowchart TD
     end
     subgraph Logic["Application modules"]
         Allocator["Allocation optimizer"]
+        Stock["Sharded stock counters"]
+        Explanation["Allocation explanation"]
         Saga["Saga and expiry processing"]
         Payment["Deterministic mock payment"]
     end
@@ -36,11 +38,17 @@ flowchart TD
     Harness -->|"load and checks"| ApiTwo
     ApiOne -->|"reservation placement"| Allocator
     ApiTwo -->|"reservation placement"| Allocator
+    ApiOne -->|"lock capacity shards"| Stock
+    ApiTwo -->|"lock capacity shards"| Stock
+    ApiOne -->|"persist rationale"| Explanation
+    ApiTwo -->|"persist rationale"| Explanation
     ApiOne -->|"API transactions"| Db
     ApiTwo -->|"API transactions"| Db
     ApiOne -->|"background tasks"| Saga
     ApiTwo -->|"background tasks"| Saga
     Saga -->|"charge or reconcile"| Payment
+    Stock -->|"shard transactions"| Db
+    Explanation -->|"saved with reservation"| Db
     Saga -->|"save order and stock state"| Db
     Payment -->|"persist payment result"| Db
 ```
@@ -61,6 +69,8 @@ flowchart LR
     end
     subgraph BusinessLayer["Application logic"]
         cAllocation["app.allocation optimizer"]
+        cStock["app.stock shard counters"]
+        cExplanation["app.explanations rationale"]
         cWorker["app.worker saga and expiry"]
         cPayment["app.payments mock adapter"]
         cIdempotency["Idempotency handling"]
@@ -71,10 +81,13 @@ flowchart LR
     end
 
     cMain -->|"requests placement"| cAllocation
+    cMain -->|"reserves capacity shards"| cStock
+    cMain -->|"builds and reads rationale"| cExplanation
     cMain -->|"reads and writes state"| cDb
     cMain -->|"stores replay result"| cIdempotency
     cIdempotency -->|"uses transactions"| cDb
     cWorker -->|"loads and updates orders"| cDb
+    cWorker -->|"releases or consumes shard maps"| cStock
     cWorker -->|"charges or reconciles"| cPayment
     cPayment -->|"stores provider state"| cDb
     cDb -->|"SQL transactions"| cPostgres
@@ -94,12 +107,13 @@ flowchart LR
 
 ### Data storage and architectural decisions
 
-PostgreSQL stores inventory counters, reservations and lines, orders,
-fulfilment, idempotency responses, and mock payment outcomes. There is no cache
-or message broker. Row-locked inventory transactions protect concurrent
-reservations; persisted order and payment state lets either replica continue
-recovery after a restart. The allocation optimizer uses bounded branch and
-bound (up to 100,000 search states) and reports when it cannot prove optimality.
+PostgreSQL stores 16 sharded stock counters per SKU/node, active reservation
+shard mappings, allocation explanations, orders, fulfilment, idempotency
+responses, and mock payment outcomes. Reservation updates lock shard rows,
+not a global inventory row; persisted order and payment state lets either
+replica continue recovery after a restart. The allocation optimizer uses
+bounded branch and bound (up to 100,000 search states) and reports when it
+cannot prove optimality.
 
 See [DESIGN.md](./DESIGN.md) for consistency and failure-mode details, and the
 [detailed architecture report](./.github/modernize/assessment/engines/facts/architecture-diagram.md)
@@ -124,10 +138,10 @@ The Compose services use the following database configuration:
 
 Local Python commands use `localhost:5432`. Containers use `db:5432`.
 
-Reservation writes lock only the requested SKU/node rows and maintain durable
-stock counters. Checkout runs as a recoverable saga. See [DESIGN.md](./DESIGN.md)
-for consistency choices, failure handling, optimization limits, and deliberate
-omissions.
+Reservation writes use database-locked counter shards and maintain durable
+reservation-to-shard mappings. Checkout runs as a recoverable saga. See
+[DESIGN.md](./DESIGN.md) for consistency choices, failure handling, optimization
+limits, and deliberate omissions.
 
 ## Run
 
@@ -149,6 +163,12 @@ python harness/generate.py --url http://localhost:8001
 python -m harness.allocation_benchmark
 python harness/invariants.py --url http://localhost:8002
 ```
+
+The generator prints a summary such as `Seeded 15 nodes and 750 SKU/node
+positions; 1200 total units across 50 SKUs.` The 750 is the number of
+SKU-at-node combinations (`50 × 15`), not the number of stock units. Each node
+also has a `distance_km` value; generated sample distances are repeatable for a
+given seed and are estimates, not live road-routing distances.
 
 ## Bash command reference
 
@@ -174,14 +194,16 @@ services are running; API integration checks also need both replicas.
 | Command | Meaning |
 |---|---|
 | `python -m pip install -r requirements.txt` | Install the Python packages used by the API, harnesses, and tests. |
-| `python harness/generate.py --url http://localhost:8001` | Create the default sample dataset (50 SKUs, 15 nodes, 1,200 units total) through API replica 1. |
+| `python harness/generate.py --url http://localhost:8001` | Create the default sample dataset (50 SKUs, 15 nodes, 750 SKU/node positions, 1,200 units total) through API replica 1. |
+| `python harness/generate.py --url http://localhost:8001 --skus 50 --warehouses 5 --stores 200 --stock-units 1200 --seed 73 --sku-prefix DOD- --node-prefix DOD-` | Create the Definition-of-done footprint: 50 SKUs across five warehouses and 200 stores, with 1,200 units total. |
 | `python harness/generate.py --url http://localhost:8001 --skus 20 --nodes 5 --stock-units 500 --seed 73` | Generate a smaller/custom dataset; `--seed` makes generated data repeatable. |
 | `curl -fsS http://localhost:8001/health` | Check that replica 1 can reach PostgreSQL; `-f` treats HTTP errors as failures, `-sS` keeps output quiet except errors. |
 | `curl -fsS http://localhost:8002/health` | Perform the same health check against replica 2. |
 | `curl -fsS http://localhost:8001/inventory` | Print current inventory availability as JSON. |
 
-The generator accepts `--url`, `--skus`, `--nodes`, `--stock-units`, and
-`--seed`. Use `python harness/generate.py --help` to display those options.
+The generator accepts `--url`, `--skus`, `--nodes` or `--warehouses` and
+`--stores`, `--stock-units`, `--seed`, and optional SKU/node prefixes. Use
+`python harness/generate.py --help` to display those options.
 
 ### Test, benchmark, and verify
 
@@ -193,12 +215,21 @@ The generator accepts `--url`, `--skus`, `--nodes`, `--stock-units`, and
 | `DATABASE_URL="postgresql://aptos:aptos@localhost:5432/inventory" python -m pytest -q tests/test_reservation_expiry_api.py` | Run the five-minute reservation expiry test; it takes at least five minutes. |
 | `python -m pytest -q tests/test_allocation.py` | Run allocation and shipment-optimization tests. |
 | `python -m harness.allocation_benchmark` | Compare the allocation optimizer with the nearest-node-per-line greedy approach. |
-| `python harness/invariants.py --url http://localhost:8002` | Check stock conservation and safety-stock invariants through replica 2. |
-| `python harness/load.py --url http://localhost:8001 --requests 5000 --workers 32` | Generate concurrent reservation/checkout traffic, using the default second replica and 50 SKUs, then wait for work to finish. |
-| `python harness/load.py --help` | Show load-test options, including the second API URL, request count, worker count, SKU count, and completion wait limit. |
+| `python harness/invariants.py --url http://localhost:8002` | Check stock conservation, shard totals, active reservation mappings, safety stock, and confirmed fulfilment. |
+| `python harness/load.py --url http://localhost:8001 --url2 http://localhost:8002 --requests 5000 --workers 32 --skus 50 --sku-prefix DOD- --replay-count 500 --kill-replica api1 --kill-after 2500` | Run the 5,000-attempt workload, kill/restart `api1` halfway through, replay 500 checkout keys, and wait up to six minutes for reservations to clear. |
+| `python harness/hot_sku_benchmark.py --requests 10000 --workers 32` | Measure single-row versus 16-shard counter writes and print the local throughput gain. |
+| `python harness/load.py --help` | Show load, replay, and replica-kill options. |
 
-The load harness accepts `--url`, `--url2`, `--requests`, `--workers`,
-`--skus`, and `--wait-seconds`. The invariant checker accepts `--url`.
+Run the load command against a disposable inventory dataset. The load harness
+accepts `--replay-count`, `--kill-replica`, and `--kill-after` in addition to
+the URL, request, worker, SKU, and wait options. The invariant checker accepts
+`--url` and reads PostgreSQL using `DATABASE_URL` or the Compose default.
+
+On the current local Compose/PostgreSQL run, the hot-SKU microbenchmark
+measured 494.3 single-row writes/second versus 581.0 sharded writes/second
+(17.5% gain) over 10,000 writes with 32 workers. This isolates counter-write
+contention and is not an end-to-end checkout throughput claim; rerun it on the
+target environment for comparable measurements.
 
 ### Try the reservation and checkout API
 
@@ -257,6 +288,7 @@ the database.
 | `POST` | `/inventory` | Seed or replace inactive inventory |
 | `GET` | `/inventory` | Report physical, reserved, sold, and online availability |
 | `POST` | `/reservations` | Create a five-minute stock hold |
+| `GET` | `/reservations/{reservation_id}/explanation` | Explain the persisted node selection and allocation objectives |
 | `POST` | `/checkout` | Create an order and start checkout processing |
 | `GET` | `/orders/{order_id}` | Read checkout, reservation, and fulfilment state |
 | `GET` | `/health` | Check API/database health |
@@ -268,8 +300,9 @@ for another operation returns `409 IDEMPOTENCY_KEY_REUSED`.
 | Endpoint | Request body | Success | Main errors |
 |---|---|---|---|
 | `POST /inventory` | `{"nodes":[...],"stock":[...]}` | `201` | `422 SAFETY_STOCK_EXCEEDS_STOCK`, `409 INVENTORY_ALREADY_IN_USE` |
-| `POST /reservations` | `{"lines":[{"sku":"...","quantity":1}]}` | `201` with allocation details | `409 OUT_OF_STOCK` |
-| `POST /checkout` | `{"reservation_id":"<uuid>"}` | `202` with `order_id` | `409 RESERVATION_NOT_ACTIVE` |
+| `POST /reservations` | `{"lines":[{"sku":"...","quantity":1}]}` | `201` with allocation details | `409 OUT_OF_STOCK`, `503 INVENTORY_BUSY` |
+| `GET /reservations/{reservation_id}/explanation` | No body | `200` with selected nodes, lines, distance, and rationale | `404 RESERVATION_NOT_FOUND`, `409 ALLOCATION_EXPLANATION_UNAVAILABLE` |
+| `POST /checkout` | `{"reservation_id":"<uuid>"}` | `201` with `order_id` | `409 RESERVATION_NOT_ACTIVE` |
 | `GET /orders/{order_id}` | No body | `200` | `404 ORDER_NOT_FOUND` |
 
 All write endpoints also return `422` for missing/invalid headers or request
@@ -317,6 +350,9 @@ ORDER_ID="$(printf '%s' "$ORDER" | python -c 'import json,sys; print(json.load(s
 
 # GET /orders/{order_id}: check the order's current status and fulfilment.
 curl -fsS "$API_URL/orders/$ORDER_ID"
+
+# GET /reservations/{reservation_id}/explanation: see why its node set was chosen.
+curl -fsS "$API_URL/reservations/$RESERVATION_ID/explanation"
 ```
 
 The checkout response is asynchronous: the final command may initially show
@@ -361,20 +397,28 @@ stateDiagram-v2
 | Table | Responsibility |
 |---|---|
 | `nodes` | Fulfilment-node identifiers and distance |
-| `inventory` | Initial, reserved, sold, and safety-stock counters |
+| `inventory` | Initial quantity and safety-stock floor for each SKU/node |
+| `inventory_shards` | Sixteen independently locked online-stock counters per SKU/node |
 | `reservations` | Hold lifecycle and expiry |
 | `reservation_lines` | Exact SKU/node quantities assigned to a hold |
+| `reservation_shards` | Shard quantities reserved by each active hold |
 | `orders` | Checkout state and reservation relationship |
 | `order_fulfilment` | Confirmed SKU/node allocations |
 | `mock_payments` | Idempotent provider outcome and reconciliation delay |
 | `idempotency_keys` | Operation binding and replayed status/body |
 
+`GET /reservations/{reservation_id}/explanation` returns the rationale saved
+with the hold, including selected nodes, per-node lines, objective order,
+distance, optimizer bound status, and which SKU demands would become infeasible
+within that selected node set if a node were removed.
+
 All write endpoints require a unique `Idempotency-Key`. Retrying the same key and operation returns the original HTTP status and JSON body.
 
 1. `POST /inventory` with node distances and stock rows. This endpoint exists for repeatable local setup.
 2. `POST /reservations` with `{"lines":[{"sku":"SKU-000","quantity":1}]}`. Returns `201`, its safety-aware hold placement, optimizer bound status, and a five-minute expiry.
-3. `POST /checkout` with `{"reservation_id":"..."}`. Returns `202` with an order ID. Poll `GET /orders/{order_id}` until `CONFIRMED`, `PAYMENT_DECLINED`, or `PAYMENT_UNKNOWN`.
+3. `POST /checkout` with `{"reservation_id":"..."}`. Returns `201 Created` with an order ID. Poll `GET /orders/{order_id}` until `CONFIRMED`, `PAYMENT_DECLINED`, or `PAYMENT_UNKNOWN`.
 4. `GET /inventory` reports physical and online availability.
+5. `GET /reservations/{reservation_id}/explanation` reports the persisted node rationale and distances for the selected hold placement.
 
 Example:
 
@@ -419,7 +463,10 @@ DATABASE_URL="postgresql://aptos:aptos@localhost:5432/inventory" \
 DATABASE_URL="postgresql://aptos:aptos@localhost:5432/inventory" \
   python -m pytest -q tests/test_postgres_concurrency.py::test_last_unit_race_across_two_replicas
 python -m harness.allocation_benchmark
-python harness/load.py --url http://localhost:8001 --requests 5000 --workers 32
+python harness/hot_sku_benchmark.py --requests 10000 --workers 32
+python harness/load.py --url http://localhost:8001 --url2 http://localhost:8002 \
+  --requests 5000 --workers 32 --skus 50 --sku-prefix DOD- --replay-count 500 \
+  --kill-replica api1 --kill-after 2500
 python harness/invariants.py --url http://localhost:8002
 ```
 
@@ -430,7 +477,7 @@ DATABASE_URL="postgresql://aptos:aptos@localhost:5432/inventory" \
   python -m pytest -q tests/test_reservation_expiry_api.py
 ```
 
-The targeted two-replica race seeds one unit, synchronizes requests to ports 8001 and 8002, and asserts one `201`, one `409 OUT_OF_STOCK`, and no oversell. The first pytest command runs unit tests; the second enables API integration tests and excludes the slow expiry case. The benchmark compares the optimizer with nearest-node-per-line greedy. The load test alternates requests between both replicas; afterward, the invariant checker verifies stock conservation and safety stock across every SKU/node.
+The targeted two-replica race seeds one unit, synchronizes requests to ports 8001 and 8002, and asserts one `201`, one `409 OUT_OF_STOCK`, and no oversell. The first pytest command runs unit tests; the second enables API integration tests and excludes the slow expiry case. The allocation benchmark requires a strictly lower split rate than nearest-node-per-line greedy. The hot-SKU benchmark reports the local single-row versus sharded-counter throughput; the load test replays 500 checkout keys and kills/restarts `api1` halfway through; the invariant checker verifies stock, shard, reservation, safety-stock, and fulfilment consistency.
 
 The checkout replay test verifies that concurrent requests on two replicas
 receive the same order, that an unknown payment remains reserved, and that the
@@ -470,10 +517,19 @@ at `compose.yaml`, and design rationale at `DESIGN.md`.
 | Safety stock | The allocation test requests 2 units where a store has 3 physical units and 2 safety units, while a warehouse has capacity. | The store contributes at most 1 online unit; the 2-unit request is fulfilled from the warehouse. |
 | Idempotent replay | Repeat a write with the exact same `Idempotency-Key` and request body, including checkout. | The replay returns the original status/body and does not create another reservation or order. Reusing the key for another operation returns `409`. |
 | Crash during checkout | Start the load test, kill `api1` during processing, then restart it. After the load run completes, run the invariant checker. | The surviving worker or restarted replica resumes persisted work; eventually there are no leaked reservations and stock invariants hold. |
+| Hot-SKU handling | Run `python harness/hot_sku_benchmark.py --requests 10000 --workers 32`. | The script reports writes/second for a single-row baseline and the 16-shard counter path, including the measured percentage gain for this machine. |
+| Allocation explanation | Call `GET /reservations/{reservation_id}/explanation` for a held reservation. | The response identifies the chosen nodes, per-node SKU quantities, distance, shipment objective, search result, and why each node is included. |
 
 Manual scenario scripts and Definition-of-done checks have moved to
 [the manual testing guide](./docs%28for%20testing%20worked%20example%29/manual-testing.md).
 
-## Known limits / next week
+## Scope and limits
 
-The mock provider persists in the same database, so it tests idempotent unknown-outcome recovery but not network partitions to a separately operated payment service. Search is bounded at 100,000 states and may return a feasible, non-optimal allocation with an explicit `optimal=false`. The load driver uses one-SKU baskets by default; extend it with mixed-SKU generated baskets and an invariant check during replica termination. Next, I would add a dedicated provider adapter with webhook reconciliation, customer-specific distance matrices, inventory replenishment, and measured hot-SKU sharding only if profiling shows row contention is the bottleneck.
+The mock provider persists in the same database, so it tests idempotent
+unknown-outcome recovery but not network partitions to a separately operated
+payment service. Allocation search is bounded at 100,000 states and may return
+a feasible, non-optimal placement with `optimal=false`. The load harness uses
+one-SKU baskets across the configured SKU set; its resilience option kills and
+restarts one local Compose replica. The hot-SKU benchmark is a local
+single-row-versus-sharded-counter microbenchmark, so its throughput result is
+specific to the host and database configuration.

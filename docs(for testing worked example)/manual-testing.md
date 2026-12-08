@@ -2,6 +2,42 @@
 ### Commands for the worked-example checks
 Copy-paste procedures for the worked examples and Definition-of-done checks. Run Bash blocks from the repository root with the required Docker Compose services running.
 
+### Run the automated reservation and checkout checks
+
+This runs the API idempotency checks, the last-unit race across both replicas,
+checkout replay/saga checks, and the five-minute expiry test. The expiry test
+takes a little over five minutes. Run the declined-payment Bash check below as
+well to ensure a decline was observed and its reservation was released.
+
+```bash
+set -euo pipefail
+export DATABASE_URL="${DATABASE_URL:-postgresql://aptos:aptos@localhost:5432/inventory}"
+
+# Verify inventory seeding replays the original write result with the same key.
+RUN_ID="$(date +%s)-$$-$RANDOM"
+SEED_BODY="{\"nodes\":[{\"node_id\":\"idem-node-$RUN_ID\",\"distance_km\":1}],\"stock\":[{\"sku\":\"idem-sku-$RUN_ID\",\"node_id\":\"idem-node-$RUN_ID\",\"quantity\":2}]}"
+SEED_FIRST="$(curl -fsS -X POST http://localhost:8001/inventory \
+  -H "Idempotency-Key: inventory-$RUN_ID" \
+  -H 'Content-Type: application/json' \
+  -d "$SEED_BODY")"
+SEED_REPLAY="$(curl -fsS -X POST http://localhost:8002/inventory \
+  -H "Idempotency-Key: inventory-$RUN_ID" \
+  -H 'Content-Type: application/json' \
+  -d "$SEED_BODY")"
+python -c 'import json,sys; assert json.loads(sys.argv[1]) == json.loads(sys.argv[2])' \
+  "$SEED_FIRST" "$SEED_REPLAY"
+echo "PASS: POST /inventory idempotency replay"
+
+# These tests cover reservation replay, checkout replay, the two-replica race,
+# and automatic expiry. The expiry test takes a little over five minutes.
+python -m pytest -q \
+  tests/test_inventory_api.py \
+  tests/test_postgres_concurrency.py::test_last_unit_race_across_two_replicas \
+  tests/test_postgres_concurrency.py::test_in_flight_idempotency_replay_returns_one_reservation \
+  tests/test_checkout_api.py \
+  tests/test_reservation_expiry_api.py
+```
+
 ### Manually observe hold and expiry
 
 With Docker Compose running, paste this whole block into one Bash terminal.
@@ -190,14 +226,14 @@ for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
     -H 'Content-Type: application/json' \
     -d "{\"reservation_id\":\"$RESERVATION_ID\"}")"
 
-  [[ "$CHECKOUT_HTTP" == "202" ]] || {
+  [[ "$CHECKOUT_HTTP" == "201" ]] || {
     echo "Checkout failed: HTTP $CHECKOUT_HTTP"
     cat "$TMP/checkout.json"
     exit 1
   }
 
   ORDER_ID="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["order_id"])' "$TMP/checkout.json")"
-  echo "Checkout HTTP 202; order_id=$ORDER_ID"
+  echo "Checkout HTTP 201; order_id=$ORDER_ID"
 
   # Poll until payment reaches a terminal state.
   DEADLINE=$((SECONDS + 30))
@@ -249,7 +285,7 @@ echo "No declined payment in $MAX_ATTEMPTS attempts. Run the script again."
 exit 1
 ```
 
-The checkout request initially returns `202 Accepted`; the script polls
+The checkout request initially returns `201 Created`; the script polls
 `GET /orders/{order_id}` until the order is `CONFIRMED` or `PAYMENT_DECLINED`.
 For a declined payment, expected output includes
 `reservation_status=RELEASED fulfilment=[]` and matching before/after
@@ -554,7 +590,7 @@ started by this test.
 With PostgreSQL and both API replicas running, run this Bash block from the
 repository root. It creates a reservation, then sends checkout requests to
 both replicas concurrently with the same idempotency key. It checks that both
-requests return the same `202` response and that only one order exists for the
+requests return the same `201` response and that only one order exists for the
 reservation.
 
 ```bash
@@ -605,8 +641,8 @@ STATUS2="$(cat "$TMP/r2.status")"
 echo "Replica 1: HTTP $STATUS1 $(cat "$TMP/r1.json")"
 echo "Replica 2: HTTP $STATUS2 $(cat "$TMP/r2.json")"
 
-[[ "$STATUS1" == "202" && "$STATUS2" == "202" ]] || {
-  echo "FAIL: expected HTTP 202 from both requests"
+[[ "$STATUS1" == "201" && "$STATUS2" == "201" ]] || {
+  echo "FAIL: expected HTTP 201 from both requests"
   exit 1
 }
 
@@ -632,7 +668,7 @@ echo "Orders for reservation: $ORDER_COUNT"
 echo "PASS: same checkout result from both replicas; exactly one order created."
 ```
 
-Both responses should have HTTP `202` and the same order ID. The order may
+Both responses should have HTTP `201` and the same order ID. The order may
 initially be `CHECKOUT_PENDING`; payment processing continues asynchronously.
 
 The payment outcome is deterministic for each generated order ID, but the
@@ -642,21 +678,20 @@ standalone `python -m pytest -q tests/test_payment_simulation.py` checks the
 mock provider's deterministic outcome distribution.
 
 The load-and-restart check is a resilience smoke test, not a deterministic
-crash-at-the-exact-instruction-after-payment test. Seed inventory first. Start
-this in one terminal:
+crash-at-the-exact-instruction-after-payment test. Seed the 50-SKU test
+inventory first. The harness kills and restarts the selected local Compose
+replica after the configured number of completed requests, retries transport
+failures through the other replica, and performs the 500 idempotency replays:
 
 ```bash
-python harness/load.py --url http://localhost:8001 --url2 http://localhost:8002 --requests 5000 --workers 32
+python harness/load.py \
+  --url http://localhost:8001 --url2 http://localhost:8002 \
+  --requests 5000 --workers 32 --skus 50 --replay-count 500 \
+  --kill-replica api1 --kill-after 2500
 ```
 
-While it is still running, use another terminal to stop and restart `api1`,
-then check the invariants:
-
-```bash
-docker compose kill -s KILL api1
-docker compose up -d api1
-python harness/invariants.py --url http://localhost:8002
-```
+After it finishes, run `python harness/invariants.py --url
+http://localhost:8002`.
 
 ### Inspect an order after recovery
 
@@ -878,7 +913,7 @@ docker compose kill -s KILL api1
 docker compose up -d api1
 ```
 
-After the load test completes, run `python harness/invariants.py --url http://localhost:8002`. The load harness waits up to 6 minutes for reservations to finish processing. `docker compose down -v` removes the named database volume so the sample 1,200-unit dataset can be reseeded. The harness scripts are separate from application code: `invariants.py` checks stock conservation and safety floors; `load.py` creates concurrent holds and checkouts across both replicas.
+After the load test completes, run `python harness/invariants.py --url http://localhost:8002`. The load harness waits up to 6 minutes for reservations to finish processing. `docker compose down -v` removes the named database volume so the sample dataset can be reseeded. The harness scripts are separate from application code: `invariants.py` checks stock conservation, shard totals, active reservation mappings, safety floors, and confirmed fulfilment; `load.py` creates concurrent holds/checkouts across both replicas, replays 500 checkout keys, and can kill/restart a replica.
 
 There is no customer-initiated reservation-cancellation endpoint in the current API. Reservations are released automatically after expiry or a confirmed payment decline; the expiry test covers the former and the checkout test covers the latter when that simulated outcome occurs.
 
@@ -887,47 +922,79 @@ There is no customer-initiated reservation-cancellation endpoint in the current 
 Run these checks with PostgreSQL and both API replicas running. Seed a clean,
 disposable inventory before the load test; `--stock-units 1200` distributes
 1,200 units total across the generated SKU/node positions.
+This runner checks the allocation baseline and general replica recovery. Also
+run the earlier **Manually verify payment-unknown reconciliation** and
+**Crash mid-saga** Bash blocks: they specifically test the unknown-payment
+state and recovery after a persisted charged payment.
 
 ```bash
+set -euo pipefail
+
+RUN_ID="$(date +%s)-$$"
+SKU_PREFIX="DOD-$RUN_ID-"
+NODE_PREFIX="DOD-$RUN_ID-"
+
+echo "[1/7] Checking both API replicas..."
 curl -fsS http://localhost:8001/health
 curl -fsS http://localhost:8002/health
 
-# Seed 50 SKUs, 15 nodes, and 1,200 total units.
-python harness/generate.py --url http://localhost:8001 \
-  --skus 50 --nodes 15 --stock-units 1200 --seed 73
+# Seed 50 SKUs, five warehouses, 200 stores, and 1,200 total units.
+echo "[2/7] Seeding isolated test inventory..."
+python -u harness/generate.py --url http://localhost:8001 \
+  --skus 50 --warehouses 5 --stores 200 --stock-units 1200 --seed 73 \
+  --sku-prefix "$SKU_PREFIX" --node-prefix "$NODE_PREFIX"
 
-# Send 5,000 total attempts, using up to 32 worker threads, then wait up to 6 minutes.
-python harness/load.py \
+# Send 5,000 attempts, replay 500 checkout keys, kill/restart api1 mid-run,
+# and wait up to 6 minutes for reservations to clear. The load script prints
+# progress every 250 completed attempts for this request count.
+echo "[3/7] Running the 5,000-attempt SIGKILL/replay recovery test..."
+python -u harness/load.py \
   --url http://localhost:8001 --url2 http://localhost:8002 \
-  --requests 5000 --workers 32 --skus 50 --wait-seconds 360
+  --requests 5000 --workers 32 --skus 50 --sku-prefix "$SKU_PREFIX" \
+  --replay-count 500 --kill-replica api1 --kill-after 2500 \
+  --wait-seconds 360
 
-# Check stock conservation, non-negative counters, and safety stock.
-python harness/invariants.py --url http://localhost:8002
+# Check stock conservation, non-negative counters, and safety stock using
+# the API container's database connection.
+echo "[4/7] Checking inventory and fulfilment invariants..."
+docker compose exec -T api2 python - --url http://localhost:8000 \
+  < harness/invariants.py
 
 # Compare optimized split-shipment rate with the greedy baseline.
-python -m harness.allocation_benchmark
+echo "[5/7] Comparing allocation with the greedy baseline..."
+python -u -m harness.allocation_benchmark
 
-# Verify the existing concurrent checkout replay integration test.
+# Measure local single-row versus sharded-counter throughput.
+echo "[6/7] Measuring hot-SKU counter throughput..."
+python harness/hot_sku_benchmark.py --requests 10000 --workers 32
+
+# Verify concurrent checkout idempotency and replica-race behavior.
+echo "[7/7] Running checkout and replica-race integration tests..."
 DATABASE_URL="postgresql://aptos:aptos@localhost:5432/inventory" \
-  python -m pytest -q tests/test_checkout_api.py::test_checkout_replay_persists_order_and_finishes_saga
+  python -m pytest -q tests/test_postgres_concurrency.py tests/test_checkout_api.py
 ```
 
 The allocation audit below should return zero rows; it checks that confirmed
-fulfilment totals match each inventory position's sold quantity:
+fulfilment totals match the aggregate sharded sold quantity:
 
 ```bash
 docker compose exec -T db psql -U aptos -d inventory -P pager=off -c "
-SELECT i.sku, i.node_id, i.sold_qty,
-       COALESCE(SUM(f.quantity), 0) AS allocated_qty
-FROM inventory i
-LEFT JOIN order_fulfilment f ON f.sku = i.sku AND f.node_id = i.node_id
-GROUP BY i.sku, i.node_id, i.sold_qty
-HAVING COALESCE(SUM(f.quantity), 0) <> i.sold_qty;
+SELECT p.sku, p.node_id, p.sold_qty,
+       COALESCE(f.allocated_qty, 0) AS allocated_qty
+FROM inventory_positions AS p
+LEFT JOIN (
+    SELECT f.sku, f.node_id, SUM(f.quantity) AS allocated_qty
+    FROM order_fulfilment AS f
+    JOIN orders AS o ON o.id = f.order_id
+    WHERE o.status = 'CONFIRMED'
+    GROUP BY f.sku, f.node_id
+) AS f ON f.sku = p.sku AND f.node_id = p.node_id
+WHERE COALESCE(f.allocated_qty, 0) <> p.sold_qty;
 "
 ```
 
-To inject a replica failure, start the load command in one terminal and, while
-it is active, use another terminal:
+To inject a replica failure manually instead of using `--kill-replica`, start
+the load command with `--replay-count 0` in one terminal, then use another:
 
 ```bash
 docker compose kill -s KILL api1
@@ -935,9 +1002,112 @@ docker compose up -d api1
 ```
 
 Then rerun `python harness/invariants.py --url http://localhost:8002`. This is
-a resilience smoke test: the current load harness sends 5,000 total attempts
-with at most 32 workers, does not retry failed HTTP requests, and may stop if
-it sends a request to `api1` while it is down. The checkout replay test checks
-concurrent requests for one key, not 500 random keys. The allocation benchmark
-prints both rates and allows equality; for a strict Level 2 result, verify that
-the optimized rate is lower than the printed greedy rate.
+a resilience smoke test; the automated `--kill-replica` option performs the
+same kill/restart, retries interrupted HTTP requests with the original
+idempotency key, and verifies that the surviving service eventually clears
+reservations. The automated allocation benchmark fails if the optimized split
+rate is equal to or above the greedy baseline. The hot-SKU benchmark reports
+the measured local throughput gain; results depend on host and database load.
+
+### Test Level 3 hot-SKU sharding and allocation explanation
+
+Run this from the repository root with both API replicas and PostgreSQL
+available. It measures the single-row versus 16-shard write rates, verifies
+that the sharded path is faster in this run, confirms the API created 16
+shards for the seeded SKU, then checks the allocation explanation response.
+
+```bash
+set -euo pipefail
+
+API1="http://localhost:8001"
+API2="http://localhost:8002"
+RUN_ID="$(date +%s)-$$-$RANDOM"
+SKU="level3-$RUN_ID"
+NODE="level3-node-$RUN_ID"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+# Benchmark persisted single-row and sharded counter writes in PostgreSQL.
+docker compose exec -T api1 python - --requests 10000 --workers 32 \
+  < harness/hot_sku_benchmark.py | tee "$TMP/hot-sku.txt"
+GAIN="$(awk -F= '/^throughput_gain_percent=/{print $2}' "$TMP/hot-sku.txt")"
+[[ -n "$GAIN" ]] || {
+  echo "FAIL: benchmark did not report throughput_gain_percent"
+  exit 1
+}
+awk -v gain="$GAIN" 'BEGIN { exit !(gain > 0) }' || {
+  echo "FAIL: this benchmark run showed no positive sharding throughput gain ($GAIN%)"
+  exit 1
+}
+echo "PASS: measured sharded-counter throughput gain was ${GAIN}%"
+
+# Seed a node and hold stock through the real reservation API.
+SEED_STATUS="$(curl -sS -o "$TMP/seed.json" -w '%{http_code}' \
+  -X POST "$API1/inventory" \
+  -H "Idempotency-Key: level3-seed-$RUN_ID" \
+  -H 'Content-Type: application/json' \
+  -d "{\"nodes\":[{\"node_id\":\"$NODE\",\"distance_km\":12.5}],\"stock\":[{\"sku\":\"$SKU\",\"node_id\":\"$NODE\",\"quantity\":8,\"safety_stock\":2}]}")"
+[[ "$SEED_STATUS" == "201" ]] || {
+  echo "FAIL: inventory seed returned HTTP $SEED_STATUS"
+  cat "$TMP/seed.json"
+  exit 1
+}
+
+HOLD_STATUS="$(curl -sS -o "$TMP/hold.json" -w '%{http_code}' \
+  -X POST "$API1/reservations" \
+  -H "Idempotency-Key: level3-hold-$RUN_ID" \
+  -H 'Content-Type: application/json' \
+  -d "{\"lines\":[{\"sku\":\"$SKU\",\"quantity\":3}]}")"
+[[ "$HOLD_STATUS" == "201" ]] || {
+  echo "FAIL: reservation returned HTTP $HOLD_STATUS"
+  cat "$TMP/hold.json"
+  exit 1
+}
+RESERVATION_ID="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["reservation_id"])' "$TMP/hold.json")"
+
+# Confirm the actual API reservation occupied shard counters, not just the benchmark tables.
+SHARD_TOTAL="$(docker compose exec -T db psql -U aptos -d inventory -Atc \
+  "SELECT COUNT(*)::text || ':' || COALESCE(SUM(reserved_qty),0)::text FROM inventory_shards WHERE sku='$SKU' AND node_id='$NODE';" |
+  tr -d '\r')"
+[[ "$SHARD_TOTAL" == "16:3" ]] || {
+  echo "FAIL: expected 16 shards holding 3 units; got $SHARD_TOTAL"
+  exit 1
+}
+echo "PASS: API reservation is held across 16 stock shards (3 units total)"
+
+# Fetch the saved explanation from the other replica and validate its rationale and distances.
+curl -fsS "$API2/reservations/$RESERVATION_ID/explanation" \
+  -o "$TMP/explanation.json"
+python - "$TMP/explanation.json" "$RESERVATION_ID" "$SKU" "$NODE" <<'PY'
+import json
+import math
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as file:
+    result = json.load(file)
+reservation_id, sku, expected_node = sys.argv[2:]
+explanation = result["explanation"]
+assert result["reservation_id"] == reservation_id
+assert result["reservation_status"] == "HELD"
+assert explanation["objective"]["primary"] == "minimize shipment count"
+assert explanation["objective"]["secondary"] == "minimize total distance across selected nodes"
+assert explanation["shipments"] == 1
+assert math.isclose(explanation["total_distance_km"], 12.5)
+assert len(explanation["selected_nodes"]) == 1
+node = explanation["selected_nodes"][0]
+assert node["node_id"] == expected_node
+assert math.isclose(node["distance_km"], 12.5)
+assert node["reason"]
+assert node["lines"] == [{
+    "sku": sku,
+    "quantity": 3,
+    "online_capacity_at_reservation": 6,
+}]
+print(f"PASS: {sku} allocated to {node['node_id']} at {node['distance_km']} km")
+print(f"Why this node: {node['reason']}")
+PY
+```
+
+The throughput comparison is a local microbenchmark, so results vary with
+database and host load. If it reports no positive gain, rerun it on a quieter
+machine; the API/shard and explanation assertions are independent checks.

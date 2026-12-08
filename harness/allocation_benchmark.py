@@ -61,8 +61,8 @@ def main():
         considered += 1
         greedy_split_cases += baseline > 1
         optimized_split_cases += result.shipments > 1
-    if not considered or optimized_split_cases > greedy_split_cases:
-        raise SystemExit("FAIL: optimizer split rate exceeded the greedy baseline")
+    if not considered or optimized_split_cases >= greedy_split_cases:
+        raise SystemExit("FAIL: optimizer did not strictly beat the greedy split baseline")
     print(
         f"cases={considered} "
         f"greedy_split_rate={100 * greedy_split_cases / considered:.1f}% "

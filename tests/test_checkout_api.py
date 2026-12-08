@@ -69,7 +69,7 @@ def test_checkout_replay_persists_order_and_finishes_saga(
     with ThreadPoolExecutor(max_workers=2) as executor:
         results = list(executor.map(checkout, (api1, api2)))
 
-    assert all(result.status_code == 202 for result in results)
+    assert all(result.status_code == 201 for result in results)
     assert results[0].json() == results[1].json()
     order_id = results[0].json()["order_id"]
 

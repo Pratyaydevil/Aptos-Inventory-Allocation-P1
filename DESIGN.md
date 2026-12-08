@@ -54,11 +54,14 @@ replica has its own worker process task, while PostgreSQL is shared.
 
 ## Reservation and allocation transaction
 
-`POST /reservations` claims or replays an idempotency key, locks the inventory
-positions for the requested SKUs, computes online capacity after safety stock,
-and asks the bounded optimizer for a placement. A successful placement,
-reservation lines, reserved counters, and response are committed together.
-An infeasible request records and returns `409 OUT_OF_STOCK`.
+`POST /reservations` claims or replays an idempotency key, reads aggregate
+capacity from the shard rows for the requested SKUs, and asks the bounded
+optimizer for a placement. It then locks and updates only the selected
+`inventory_shards` rows. The reservation lines, reservation-to-shard mapping,
+allocation explanation, counters, and idempotent response commit together. An
+infeasible request records and returns `409 OUT_OF_STOCK`. Contended shard
+updates are retried; a still-busy write returns a persisted `503
+INVENTORY_BUSY`.
 
 <!-- mermaid-checked: no \n, no em-dash/en-dash, no {} in labels, subgraphs are id["label"], arrows are -->|"label"|, all subgraphs closed by end, ids unique -->
 ```mermaid
@@ -66,34 +69,47 @@ flowchart LR
     rRequest["POST reservations"]
     rIdempotency["Claim or inspect idempotency key"]
     rReplay["Return original status and body"]
-    rLock["Lock requested SKU and node rows"]
-    rCapacity["Compute online capacity after safety stock"]
+    rCapacity["Read aggregate online capacity from shards"]
     rOptimizer["Choose feasible nodes by shipment count then distance"]
-    rPersist["Write reservation, lines, counters, and response"]
+    rLock["Lock selected counter shards"]
+    rPersist["Write reservation, shard map, explanation, and response"]
     rCreated["Commit and return 201"]
     rRejected["Persist 409 OUT_OF_STOCK response"]
 
     rRequest -->|"begin request"| rIdempotency
     rIdempotency -->|"key already completed"| rReplay
-    rIdempotency -->|"new key"| rLock
-    rLock -->|"read locked counters"| rCapacity
+    rIdempotency -->|"new key"| rCapacity
     rCapacity -->|"capacity per SKU and node"| rOptimizer
-    rOptimizer -->|"placement found"| rPersist
+    rOptimizer -->|"placement found"| rLock
+    rLock -->|"reserve capacity"| rPersist
     rOptimizer -->|"no feasible placement"| rRejected
     rPersist -->|"transaction commit"| rCreated
 ```
 
-The online capacity of an inventory position is
-`initial_qty - sold_qty - reserved_qty - safety_stock`. The allocation
-objective is lexicographic: minimize the number of used nodes, then the sum of
-their distances. The default search budget is 100,000 states. If the bound is
-reached after finding a feasible placement, the API returns that placement with
-`optimizer.optimal=false`; otherwise a proven placement has `optimal=true`.
+Each SKU/node position has 16 counter shards. Shard capacities sum to
+`initial_qty - safety_stock`; each reservation records the shard quantities
+that it holds so expiry, payment decline, and successful payment can update the
+same rows. Aggregate online capacity is
+`initial_qty - safety_stock - SUM(shard.reserved_qty + shard.sold_qty)`. The
+allocation objective is lexicographic: minimize the number of used nodes, then
+the sum of their distances. The default search budget is 100,000 states. If the
+bound is reached after finding a feasible placement, the API returns that
+placement with `optimizer.optimal=false`; otherwise a proven placement has
+`optimal=true`.
+
+The explanation is saved with each reservation and exposed through
+`GET /reservations/{reservation_id}/explanation`. It reports the selected-node
+set, per-node SKU quantities, distances, objective order, search bound status,
+and which SKU demand would become infeasible within that selected set if a node
+were removed.
+`distance_km` is a scalar supplied for each node; the sample generator creates
+repeatable estimates from its seed, and no live routing or customer-specific
+distance service is involved.
 
 ## Checkout saga and recovery
 
 `POST /checkout` changes an active reservation to `CHECKOUT_PENDING`, inserts
-an order, and returns `202`. A worker on either replica processes orders in
+an order, and returns `201 Created`. A worker on either replica processes orders in
 `CHECKOUT_PENDING` or `PAYMENT_UNKNOWN`. The mock payment result is stored once
 per order ID. A timeout that makes the provider result temporarily unavailable
 sets the order to `PAYMENT_UNKNOWN` but keeps the reservation held. A later
@@ -140,10 +156,12 @@ continues from the durable order and reservation lines.
 | Table or view | Responsibility |
 |---|---|
 | `nodes` | Node identifiers and distance values |
-| `inventory` | Initial, reserved, sold, and safety-stock counters |
-| `inventory_positions` | Physical and online availability view |
-| `reservations` | Hold status and five-minute expiry |
+| `inventory` | Initial quantity and safety-stock floor |
+| `inventory_shards` | Sixteen capacity/reserved/sold counter shards per position |
+| `inventory_positions` | Aggregate physical and online availability view |
+| `reservations` | Hold status, five-minute expiry, and persisted explanation |
 | `reservation_lines` | SKU, node, and quantity held by a reservation |
+| `reservation_shards` | Shard quantities held by each active reservation |
 | `orders` | Checkout saga status and reservation relationship |
 | `order_fulfilment` | Final SKU/node allocations for confirmed orders |
 | `mock_payments` | Idempotent mock outcome and reconciliation visibility time |
@@ -157,17 +175,23 @@ online_available = physical_available - safety_stock
 sold_qty + reserved_qty + physical_available = initial_qty
 ```
 
-The database check constraint enforces
-`reserved_qty + sold_qty + safety_stock <= initial_qty`. This keeps physical
-availability at or above safety stock and online availability nonnegative.
-Reservation and checkout writes use transactions so the counters, lifecycle
-status, and persisted response move together.
+For each inventory position, the shard capacities sum to
+`initial_qty - safety_stock`; each shard enforces
+`reserved_qty + sold_qty <= capacity_qty`. The API inventory view aggregates
+the shard counters and exposes physical availability at or above safety stock.
+Reservation and checkout writes use transactions so shard mappings, counters,
+lifecycle status, fulfilment, and persisted response move together.
 
 ## Concurrency and failure handling
 
-- **Reservation race:** matching inventory rows are selected `FOR UPDATE`,
-  ordered by SKU and node. Requests with overlapping locked row sets serialize;
-  requests with disjoint locked row sets can proceed independently.
+- **Reservation race:** reservation does not lock or update a global inventory
+  row. It locks selected counter shards with `FOR UPDATE SKIP LOCKED`, retries
+  brief contention, and commits the shard updates with reservation mappings.
+  Concurrent hot-SKU requests can use different shards; the final available
+  capacity cannot be reserved twice.
+- **Safety-stock protection:** shard capacity is initialized to each position's
+  initial quantity minus its safety stock. The allocator and database updates
+  can consume only that partitioned online capacity.
 - **Idempotent replay:** a primary key on the idempotency key prevents duplicate
   writes. Replays of the same operation return the stored status and body;
   using the key for a different operation is rejected.
@@ -183,6 +207,9 @@ status, and persisted response move together.
   are durable in PostgreSQL, so either replica can resume the saga.
 - **Database unavailable:** writes fail explicitly; there is no in-memory
   fallback or success-shaped response.
+- **Concurrent schema startup:** replicas take a PostgreSQL transaction-scoped
+  advisory lock while applying idempotent schema setup and validating shard
+  conservation.
 
 ## Allocation strategy and limits
 
@@ -193,9 +220,21 @@ prune the search. It returns the best feasible result found and reports
 result may not be globally optimal for an unusually large or adversarial node
 set.
 
-The load harness uses one-SKU baskets by default. Its invariant checker
-validates stock conservation and safety-stock floors; allocation benchmarks
-compare the optimizer with nearest-node-per-line greedy allocation.
+The allocation benchmark treats a tie with greedy as a failure; the current
+deterministic fixture set must show a strictly lower optimized split rate. The
+`harness/hot_sku_benchmark.py` script measures counter-write throughput for a
+single-row baseline and the 16-shard design on the local PostgreSQL instance.
+Its result is environment-specific and should be reported with the request
+count and worker count. A local 10,000-write, 32-worker run measured 494.3
+single-row writes/second and 581.0 sharded writes/second, a 17.5% gain; this is
+a counter microbenchmark, not an end-to-end checkout throughput result.
+
+The load harness distributes 5,000 one-SKU checkout attempts across 50 SKUs,
+can kill and restart one Compose API replica mid-run, replays 500 checkout
+idempotency keys, and waits up to six minutes for reservations to clear. Its
+invariant checker validates position conservation, shard totals, active
+reservation mappings, safety-stock floors, and confirmed fulfilment against
+the reserved lines. The generator can model five warehouses and 200 stores.
 
 ## Deliberate scope
 
