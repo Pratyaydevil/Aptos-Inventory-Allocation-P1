@@ -53,54 +53,82 @@ def _process_one_order() -> bool:
             WHERE status IN ('CHECKOUT_PENDING', 'PAYMENT_UNKNOWN')
             ORDER BY created_at
             LIMIT 1
-            FOR UPDATE SKIP LOCKED
             """
         ).fetchone()
-        if order is None:
-            return False
+    if order is None:
+        return False
 
-        outcome = charge_or_reconcile(order["id"])
+    outcome = charge_or_reconcile(order["id"])
+
+    with connection() as conn:
+        current = conn.execute(
+            """
+            SELECT id, reservation_id, status
+            FROM orders
+            WHERE id = %s
+            FOR UPDATE
+            """,
+            (order["id"],),
+        ).fetchone()
+        if current is None or current["status"] not in {
+            "CHECKOUT_PENDING",
+            "PAYMENT_UNKNOWN",
+        }:
+            return True
+
         if outcome == "UNKNOWN":
             conn.execute(
                 "UPDATE orders SET status = 'PAYMENT_UNKNOWN', updated_at = now() WHERE id = %s",
-                (order["id"],),
+                (current["id"],),
             )
         elif outcome == "DECLINED":
-            _release_reservation(conn, order["reservation_id"], "RELEASED")
+            reservation = conn.execute(
+                "SELECT status FROM reservations WHERE id = %s",
+                (current["reservation_id"],),
+            ).fetchone()
+            if reservation["status"] in {"CHECKOUT_PENDING", "HELD"}:
+                _release_reservation(
+                    conn, current["reservation_id"], "RELEASED"
+                )
             conn.execute(
                 "UPDATE orders SET status = 'PAYMENT_DECLINED', updated_at = now() WHERE id = %s",
-                (order["id"],),
+                (current["id"],),
             )
         else:
-            conn.execute(
-                """
-                INSERT INTO order_fulfilment (order_id, sku, node_id, quantity)
-                SELECT %s, sku, node_id, quantity
-                FROM reservation_lines WHERE reservation_id = %s
-                ON CONFLICT (order_id, sku, node_id) DO NOTHING
-                """,
-                (order["id"], order["reservation_id"]),
-            )
-            conn.execute(
-                """
-                UPDATE inventory AS i
-                SET reserved_qty = i.reserved_qty - lines.quantity,
-                    sold_qty = i.sold_qty + lines.quantity
-                FROM (
-                    SELECT sku, node_id, quantity
+            reservation = conn.execute(
+                "SELECT status FROM reservations WHERE id = %s",
+                (current["reservation_id"],),
+            ).fetchone()
+            if reservation["status"] in {"CHECKOUT_PENDING", "HELD"}:
+                conn.execute(
+                    """
+                    INSERT INTO order_fulfilment (order_id, sku, node_id, quantity)
+                    SELECT %s, sku, node_id, quantity
                     FROM reservation_lines WHERE reservation_id = %s
-                ) AS lines
-                WHERE i.sku = lines.sku AND i.node_id = lines.node_id
-                """,
-                (order["reservation_id"],),
-            )
-            conn.execute(
-                "UPDATE reservations SET status = 'CONSUMED' WHERE id = %s",
-                (order["reservation_id"],),
-            )
+                    ON CONFLICT (order_id, sku, node_id) DO NOTHING
+                    """,
+                    (current["id"], current["reservation_id"]),
+                )
+                conn.execute(
+                    """
+                    UPDATE inventory AS i
+                    SET reserved_qty = i.reserved_qty - lines.quantity,
+                        sold_qty = i.sold_qty + lines.quantity
+                    FROM (
+                        SELECT sku, node_id, quantity
+                        FROM reservation_lines WHERE reservation_id = %s
+                    ) AS lines
+                    WHERE i.sku = lines.sku AND i.node_id = lines.node_id
+                    """,
+                    (current["reservation_id"],),
+                )
+                conn.execute(
+                    "UPDATE reservations SET status = 'CONSUMED' WHERE id = %s",
+                    (current["reservation_id"],),
+                )
             conn.execute(
                 "UPDATE orders SET status = 'CONFIRMED', updated_at = now() WHERE id = %s",
-                (order["id"],),
+                (current["id"],),
             )
     return True
 

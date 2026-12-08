@@ -30,10 +30,6 @@ def test_checkout_rejects_missing_key_and_inactive_reservation(api_replicas):
     assert inactive.json() == {"detail": {"code": "RESERVATION_NOT_ACTIVE"}}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="The saga worker holds the order row lock while the mock payment insert waits on its foreign key.",
-)
 def test_checkout_replay_persists_order_and_finishes_saga(
     api_replicas, seed_inventory, inventory_position
 ):

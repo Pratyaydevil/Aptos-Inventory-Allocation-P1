@@ -17,7 +17,7 @@ Client ── POST /reservations, /checkout ──> API replica 1 or 2
                          all durable state ─────────> PostgreSQL
 ```
 
-The mock payment's provider record is committed independently and keyed by order ID. A retry of a charge therefore cannot charge twice. A simulated timeout returns `PAYMENT_UNKNOWN`, keeps the hold, and exposes the provider outcome after a short reconciliation delay. A decline releases held quantities; a charge atomically converts reserved quantities to sold quantities and confirms the order. The worker locks an order with `FOR UPDATE SKIP LOCKED`; a process killed after provider success leaves the durable order pending, and another worker repeats the idempotent provider query and completes the stock transition.
+The mock payment's provider record is committed independently and keyed by order ID. A retry of a charge therefore cannot charge twice. A simulated timeout returns `PAYMENT_UNKNOWN`, keeps the hold, and exposes the provider outcome after a short reconciliation delay. A decline releases held quantities; a charge atomically converts reserved quantities to sold quantities and confirms the order. The worker performs payment/provider I/O outside the order-row lock, then locks the order only while applying a terminal or reconciliation transition. This avoids a foreign-key insert waiting on a worker-held order lock. A process killed after provider success leaves the durable order pending, and another worker repeats the idempotent provider query and completes the stock transition.
 
 ## Data and invariants
 

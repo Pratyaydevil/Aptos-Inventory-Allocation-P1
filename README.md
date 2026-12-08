@@ -1,5 +1,67 @@
 # P1 — Omnichannel inventory reservation
 
+## Project overview
+
+P1 is an omnichannel inventory reservation service. It accepts cart
+reservations across multiple warehouse/store nodes, applies safety-stock
+limits, minimizes shipment count and travel distance, and protects durable
+stock counters across concurrent API replicas. Checkout is implemented as a
+recoverable saga: the reservation remains held while payment is pending or
+unknown, converts to sold stock when charged, or releases stock when declined.
+
+PostgreSQL is the shared source of truth for inventory, reservations, orders,
+payment-provider records, saga state, and idempotency responses. The two FastAPI
+replicas are stateless; either replica can process work and resume it after a
+process or API restart.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Client[Client / Postman] --> API1[API replica 1 :8001]
+    Client --> API2[API replica 2 :8002]
+    API1 --> PG[(PostgreSQL)]
+    API2 --> PG
+    API1 --> Worker[Background saga / expiry worker]
+    API2 --> Worker
+    Worker --> Payment[Mock payment provider]
+    Payment --> PG
+    Harness[Generate / benchmark / load / invariants] --> API1
+    Harness --> API2
+```
+
+The background worker and API replicas share PostgreSQL rather than process-local
+locks. PostgreSQL row locks and transactions prevent overselling and make saga
+progress recoverable across replica restarts.
+
+## Tech stack
+
+- Python 3.12
+- FastAPI and Pydantic
+- PostgreSQL 17
+- Psycopg 3
+- Docker and Docker Compose
+- pytest and HTTPX
+
+## Prerequisites
+
+- Docker Desktop or Docker Engine
+- Docker Compose v2 (`docker compose`)
+- Python 3.12 for the local harness and pytest commands
+- Bash-compatible terminal (Git Bash or WSL on Windows)
+
+## Configuration
+
+The Compose services use the following database configuration:
+
+| Variable | Default / Compose value | Purpose |
+|---|---|---|
+| `DATABASE_URL` | `postgresql://aptos:aptos@localhost:5432/inventory` | PostgreSQL connection string |
+| API port | `8001` / `8002` externally | Public replica endpoints |
+| PostgreSQL port | `5432` | Local database port |
+
+Local Python commands use `localhost:5432`. Containers use `db:5432`.
+
 Two API replicas share PostgreSQL. Reservation writes lock only the requested SKU/node rows and maintain durable stock counters; checkout runs as a recoverable saga. See [DESIGN.md](./DESIGN.md) for consistency choices, failure handling, optimization limits, and deliberate omissions.
 
 ## Run
@@ -20,6 +82,74 @@ python harness/invariants.py --url http://localhost:8002
 ```
 
 ## API walk-through
+
+### API reference
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| `POST` | `/inventory` | Seed or replace inactive inventory |
+| `GET` | `/inventory` | Report physical, reserved, sold, and online availability |
+| `POST` | `/reservations` | Create a five-minute stock hold |
+| `POST` | `/checkout` | Create an order and start checkout processing |
+| `GET` | `/orders/{order_id}` | Read checkout, reservation, and fulfilment state |
+| `GET` | `/health` | Check API/database health |
+
+Write endpoints require a unique `Idempotency-Key` header. A replay with the
+same key and operation returns the original status and JSON body. Reusing a key
+for another operation returns `409 IDEMPOTENCY_KEY_REUSED`.
+
+| Endpoint | Request body | Success | Main errors |
+|---|---|---|---|
+| `POST /inventory` | `{"nodes":[...],"stock":[...]}` | `201` | `422 SAFETY_STOCK_EXCEEDS_STOCK`, `409 INVENTORY_ALREADY_IN_USE` |
+| `POST /reservations` | `{"lines":[{"sku":"...","quantity":1}]}` | `201` with allocation details | `409 OUT_OF_STOCK` |
+| `POST /checkout` | `{"reservation_id":"<uuid>"}` | `202` with `order_id` | `409 RESERVATION_NOT_ACTIVE` |
+| `GET /orders/{order_id}` | No body | `200` | `404 ORDER_NOT_FOUND` |
+
+All write endpoints also return `422` for missing/invalid headers or request
+fields. Database failures return `500 DATABASE_ERROR`.
+
+### Reservation lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> HELD: stock reserved
+    HELD --> CHECKOUT_PENDING: checkout created
+    HELD --> EXPIRED: five-minute expiry
+    HELD --> RELEASED: confirmed decline
+    CHECKOUT_PENDING --> CONSUMED: payment charged
+    CHECKOUT_PENDING --> RELEASED: payment declined
+    [*] --> EXPIRED
+```
+
+An active reservation has `HELD` status. Checkout changes it to
+`CHECKOUT_PENDING`; an expiry or decline releases all persisted reservation
+lines. A successful charge converts reserved quantities to sold quantities and
+marks the reservation `CONSUMED`.
+
+### Checkout lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> CHECKOUT_PENDING
+    CHECKOUT_PENDING --> PAYMENT_UNKNOWN: timed-out request
+    PAYMENT_UNKNOWN --> CONFIRMED: provider later reports charge
+    PAYMENT_UNKNOWN --> PAYMENT_DECLINED: provider later reports decline
+    CHECKOUT_PENDING --> CONFIRMED: payment charged
+    CHECKOUT_PENDING --> PAYMENT_DECLINED: payment declined
+```
+
+### Database design
+
+| Table | Responsibility |
+|---|---|
+| `nodes` | Fulfilment-node identifiers and distance |
+| `inventory` | Initial, reserved, sold, and safety-stock counters |
+| `reservations` | Hold lifecycle and expiry |
+| `reservation_lines` | Exact SKU/node quantities assigned to a hold |
+| `orders` | Checkout state and reservation relationship |
+| `order_fulfilment` | Confirmed SKU/node allocations |
+| `mock_payments` | Idempotent provider outcome and reconciliation delay |
+| `idempotency_keys` | Operation binding and replayed status/body |
 
 All write endpoints require a unique `Idempotency-Key`. Retrying the same key and operation returns the original HTTP status and JSON body.
 
@@ -84,7 +214,31 @@ DATABASE_URL="postgresql://aptos:aptos@localhost:5432/inventory" \
 
 The targeted two-replica race seeds one unit, synchronizes requests to ports 8001 and 8002, and asserts one `201`, one `409 OUT_OF_STOCK`, and no oversell. The first pytest command runs unit tests; the second enables API integration tests and excludes the slow expiry case. The benchmark compares the optimizer with nearest-node-per-line greedy. The load test alternates requests between both replicas; afterward, the invariant checker verifies stock conservation and safety stock across every SKU/node.
 
-The checkout workflow test currently reports an expected failure: the worker holds the order-row lock while its separate mock-payment transaction inserts a row with a foreign key to that order, leaving checkout stuck in `CHECKOUT_PENDING`. This regression is marked strict `xfail` so the suite shows the defect and fails if it unexpectedly persists after a fix.
+The checkout replay test verifies that concurrent requests on two replicas
+receive the same order, that an unknown payment remains reserved, and that the
+saga reaches `CONFIRMED` or `PAYMENT_DECLINED` without leaking stock.
+
+## Troubleshooting
+
+- **Port already in use:** stop another process on ports `8001`, `8002`, or
+  `5432`, or change the Compose host ports.
+- **Database connection failure:** wait for the `db` health check or run
+  `docker compose ps`; verify `DATABASE_URL` for direct Python tests.
+- **Empty inventory:** seed it with `python harness/generate.py --url
+  http://localhost:8001`.
+- **Docker startup failure:** confirm Docker Desktop/Engine is running and run
+  `docker compose up --build`.
+- **Checkout remains pending:** inspect API and worker logs with
+  `docker compose logs api1 api2 db`, and check the persisted `orders`,
+  `reservations`, and `mock_payments` rows.
+- **Stale test database:** stop containers and remove only this project's
+  named volume with `docker compose down -v`, then start and reseed.
+
+## Submission layout
+
+The repository contains the application under `app/`, API and concurrency tests
+under `tests/`, repeatable harnesses under `harness/`, container configuration
+at `compose.yaml`, and design rationale at `DESIGN.md`.
 
 ### P1 worked-example checks
 
