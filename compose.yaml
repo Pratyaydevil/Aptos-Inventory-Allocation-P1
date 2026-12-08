@@ -1,0 +1,41 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: inventory
+      POSTGRES_USER: aptos
+      POSTGRES_PASSWORD: aptos
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aptos -d inventory"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  api1:
+    build: .
+    environment:
+      DATABASE_URL: postgresql://aptos:aptos@db:5432/inventory
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "8001:8000"
+    restart: unless-stopped
+
+  api2:
+    build: .
+    environment:
+      DATABASE_URL: postgresql://aptos:aptos@db:5432/inventory
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "8002:8000"
+    restart: unless-stopped
+
+volumes:
+  pgdata:

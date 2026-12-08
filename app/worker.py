@@ -1,0 +1,116 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import uuid
+
+from app.db import connection
+from app.payments import charge_or_reconcile
+
+logger = logging.getLogger(__name__)
+
+
+def _release_reservation(conn, reservation_id: uuid.UUID, status: str) -> None:
+    conn.execute(
+        """
+        UPDATE inventory AS i
+        SET reserved_qty = i.reserved_qty - lines.quantity
+        FROM (
+            SELECT sku, node_id, quantity
+            FROM reservation_lines WHERE reservation_id = %s
+        ) AS lines
+        WHERE i.sku = lines.sku AND i.node_id = lines.node_id
+        """,
+        (reservation_id,),
+    )
+    conn.execute(
+        "UPDATE reservations SET status = %s WHERE id = %s",
+        (status, reservation_id),
+    )
+
+
+def _expire_holds() -> None:
+    with connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT id FROM reservations
+            WHERE status = 'HELD' AND expires_at <= now()
+            ORDER BY expires_at
+            LIMIT 50
+            FOR UPDATE SKIP LOCKED
+            """
+        ).fetchall()
+        for row in rows:
+            _release_reservation(conn, row["id"], "EXPIRED")
+
+
+def _process_one_order() -> bool:
+    with connection() as conn:
+        order = conn.execute(
+            """
+            SELECT id, reservation_id, status
+            FROM orders
+            WHERE status IN ('CHECKOUT_PENDING', 'PAYMENT_UNKNOWN')
+            ORDER BY created_at
+            LIMIT 1
+            FOR UPDATE SKIP LOCKED
+            """
+        ).fetchone()
+        if order is None:
+            return False
+
+        outcome = charge_or_reconcile(order["id"])
+        if outcome == "UNKNOWN":
+            conn.execute(
+                "UPDATE orders SET status = 'PAYMENT_UNKNOWN', updated_at = now() WHERE id = %s",
+                (order["id"],),
+            )
+        elif outcome == "DECLINED":
+            _release_reservation(conn, order["reservation_id"], "RELEASED")
+            conn.execute(
+                "UPDATE orders SET status = 'PAYMENT_DECLINED', updated_at = now() WHERE id = %s",
+                (order["id"],),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO order_fulfilment (order_id, sku, node_id, quantity)
+                SELECT %s, sku, node_id, quantity
+                FROM reservation_lines WHERE reservation_id = %s
+                ON CONFLICT (order_id, sku, node_id) DO NOTHING
+                """,
+                (order["id"], order["reservation_id"]),
+            )
+            conn.execute(
+                """
+                UPDATE inventory AS i
+                SET reserved_qty = i.reserved_qty - lines.quantity,
+                    sold_qty = i.sold_qty + lines.quantity
+                FROM (
+                    SELECT sku, node_id, quantity
+                    FROM reservation_lines WHERE reservation_id = %s
+                ) AS lines
+                WHERE i.sku = lines.sku AND i.node_id = lines.node_id
+                """,
+                (order["reservation_id"],),
+            )
+            conn.execute(
+                "UPDATE reservations SET status = 'CONSUMED' WHERE id = %s",
+                (order["reservation_id"],),
+            )
+            conn.execute(
+                "UPDATE orders SET status = 'CONFIRMED', updated_at = now() WHERE id = %s",
+                (order["id"],),
+            )
+    return True
+
+
+async def run_worker(stop: asyncio.Event) -> None:
+    while not stop.is_set():
+        try:
+            await asyncio.to_thread(_expire_holds)
+            found = await asyncio.to_thread(_process_one_order)
+            await asyncio.sleep(0.1 if found else 0.5)
+        except Exception:
+            logger.exception("Background saga worker iteration failed")
+            await asyncio.sleep(1)
