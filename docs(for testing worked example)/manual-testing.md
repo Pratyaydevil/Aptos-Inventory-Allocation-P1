@@ -1,6 +1,17 @@
 # P1 Manual Testing Guide
 ### Commands for the worked-example checks
-Copy-paste procedures for the worked examples and Definition-of-done checks. Run Bash blocks from the repository root with the required Docker Compose services running.
+Copy-paste procedures for the worked examples and Definition-of-done checks.
+
+Use two terminals throughout:
+
+- **Terminal 1** is for Docker Compose. Start the required services there and
+  leave them running; use it for Docker output and logs.
+- **Terminal 2** is for every test below. Open a Bash shell at the repository
+  root and run all test commands and code blocks there, including commands that
+  call `docker compose exec`, `kill`, `up`, or `down`. Do not run tests in the
+  terminal where Docker Compose is running.
+
+This separation applies to every test in this guide.
 
 ### Run the automated reservation and checkout checks
 
@@ -40,7 +51,8 @@ python -m pytest -q \
 
 ### Manually observe hold and expiry
 
-With Docker Compose running, paste this whole block into one Bash terminal.
+With Docker Compose running in Terminal 1, paste this whole block into Terminal
+2's Bash shell.
 It creates a unique SKU with 10 units, reserves 3, displays inventory
 immediately, waits 305 seconds, and displays inventory again. The API response
 from the reservation includes `expires_in_seconds: 300`.
@@ -78,7 +90,7 @@ show_position
 ```
 
 The sleep is slightly longer than the 300-second hold to allow the background
-worker to process the expiry. The terminal prints the first inventory values
+worker to process the expiry. Terminal 2 prints the first inventory values
 immediately; it prints the second values after the wait and final GET request.
 
 
@@ -87,10 +99,11 @@ immediately; it prints the second values after the wait and final GET request.
 
 ### Manually show the last-unit race result
 
-With both API replicas running, paste this block into a Bash terminal from the
-repository root. It creates a unique SKU with one unit, sends concurrent
-reservation requests to both replicas, prints both HTTP responses, and verifies
-that exactly one request succeeds and the other returns `OUT_OF_STOCK`.
+With both API replicas running in Terminal 1, paste this block into Terminal
+2's Bash shell at the repository root. It creates a unique SKU with one unit,
+sends concurrent reservation requests to both replicas, prints both HTTP
+responses, and verifies that exactly one request succeeds and the other returns
+`OUT_OF_STOCK`.
 
 ```bash
 set -euo pipefail
@@ -163,12 +176,12 @@ after a successful payment is confirmed.
 
 ### Manually verify a declined payment
 
-With both API replicas running, run this block in a Bash terminal separate
-from `docker compose logs`. The mock payment outcome is deterministic for each
-generated order ID, so the script tries up to 40 orders until one is declined.
-It prints each order's result and verifies that the declined order has a
-released reservation, no fulfilment, and the same inventory counters as before
-its reservation.
+With both API replicas running in Terminal 1, run this block in Terminal 2.
+Keep `docker compose logs` in Terminal 1. The mock payment outcome is
+deterministic for each generated order ID, so the script tries up to 40 orders
+until one is declined. It prints each order's result and verifies that the
+declined order has a released reservation, no fulfilment, and the same inventory
+counters as before its reservation.
 
 ```bash
 set -euo pipefail
@@ -307,11 +320,11 @@ If the order is still pending, run the command again after a short wait.
 
 ### Manually verify payment-unknown reconciliation
 
-With both API replicas running, run this block in a Bash terminal separate
-from `docker compose logs`. The mock provider produces a temporary unknown
-outcome for some generated order IDs. The script retries until it observes
-`PAYMENT_UNKNOWN`, checks that stock remains reserved and unsold during that
-state, then verifies the provider reconciliation result.
+With both API replicas running in Terminal 1, run this block in Terminal 2.
+Keep `docker compose logs` in Terminal 1. The mock provider produces a
+temporary unknown outcome for some generated order IDs. The script retries
+until it observes `PAYMENT_UNKNOWN`, checks that stock remains reserved and
+unsold during that state, then verifies the provider reconciliation result.
 
 ```bash
 set -euo pipefail
@@ -906,7 +919,10 @@ test "$first" = "$second" && echo "PASS: replay returned the original response"
 
 Payment outcomes are selected deterministically from the generated order ID, not through a test-only API switch. A single checkout may not produce a decline or timeout; submit multiple checkouts and poll each order to observe both paths. The unknown state is temporary because the mock provider resolves it after its status becomes visible.
 
-To exercise replica recovery, run the load test in one terminal and, while it is active, run this in another:
+To exercise replica recovery, run the load test in Terminal 2 and, while it is
+active, run this command in Terminal 2 as well (in another shell tab or after
+the load test is configured to run in the background). Keep Docker output in
+Terminal 1:
 
 ```bash
 docker compose kill -s KILL api1
@@ -994,7 +1010,8 @@ WHERE COALESCE(f.allocated_qty, 0) <> p.sold_qty;
 ```
 
 To inject a replica failure manually instead of using `--kill-replica`, start
-the load command with `--replay-count 0` in one terminal, then use another:
+the load command in Terminal 2, then run the following command from another
+shell in Terminal 2 while it is active. Keep Docker output in Terminal 1:
 
 ```bash
 docker compose kill -s KILL api1
